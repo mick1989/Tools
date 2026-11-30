@@ -25,6 +25,9 @@
                   SendOnBehalf), doorsturen (intern/extern, kopie bewaren,
                   inbox-regels die doorsturen), map rechten (agenda e.a.) en
                   'toegang tot andere mailboxen' (offboarding).
+    Dynamisch:    per gebruiker de dynamische Entra-groepen waar die lid van
+                  is (of alle, met Lid ja/nee), met de regel naast de huidige
+                  attribuutwaarden van de gebruiker (ook memberOf/assignedPlans).
     Doorsturen:   overzicht van alle mailboxen in de tenant met doorsturen,
                   met export en 'uitzetten voor selectie'.
     Ontvangers:   alles met een mailadres (mailboxen, M365-groepen, distributie-
@@ -57,6 +60,7 @@
       Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.33.0 -Scope CurrentUser
       Install-Module ExchangeOnlineManagement -Scope CurrentUser
     Rollen: User Administrator (Entra) en Exchange Administrator (Exchange).
+    Graph-scopes: User.ReadWrite.All en Group.Read.All (dynamische groepen).
 #>
 
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -75,7 +79,7 @@ Add-Type -AssemblyName System.Data
 #region --- Globale state ---
 
 $script:GraphRoot      = "https://graph.microsoft.com/v1.0"
-$script:GraphScopes    = @("User.ReadWrite.All")
+$script:GraphScopes    = @("User.ReadWrite.All", "Group.Read.All")
 $script:Window         = $null
 $script:ExoConnected   = $false
 $script:GraphConnected = $false
@@ -1596,6 +1600,7 @@ function Open-User {
         $script:CurrentUserId = $Id
         $script:ActualManager = if ($m -and $m.id) { [pscustomobject]@{ Id = $m.id; Label = "$($m.displayName)  <$($m.userPrincipalName)>" } } else { $null }
         Reset-ExoState
+        Reset-DynState
         Set-EntraForm
         $script:DetailTabs.IsEnabled = $true
         Write-Log "Gebruiker geladen: $($u.displayName) ($($u.userPrincipalName))" "info"
@@ -1852,6 +1857,7 @@ function Invoke-TabActivated {
     if ($tab -eq $script:TabMbx)        { if (-not $script:ExoState.MbxLoaded)    { Load-MailboxTab } else { Show-MailboxGrids } }
     elseif ($tab -eq $script:TabFwd)    { if (-not $script:ExoState.FwdLoaded)    { Load-ForwardTab } else { Show-ForwardState } }
     elseif ($tab -eq $script:TabFolder) { if (-not $script:ExoState.FolderLoaded) { Load-FolderTab } else { Show-FolderGrid } }
+    elseif ($tab -eq $script:TabDyn)    { if (-not $script:DynState.Loaded)       { Load-DynTab } }
 }
 
 function Invoke-MbxRight {
@@ -3716,6 +3722,217 @@ function Invoke-ScanRemove {
 
 #endregion
 
+#region --- Dynamische groepen (1 gebruiker) ---
+
+# Attribuutnamen uit de regel-syntax (kleine letters) -> Graph-eigenschap.
+# extensionAttribute1-15 en extension_<appid>_<naam> worden apart afgehandeld.
+$script:DynAttrMap = @{
+    accountenabled = 'accountEnabled'; dirsyncenabled = 'onPremisesSyncEnabled'; city = 'city'; country = 'country'
+    companyname = 'companyName'; department = 'department'; displayname = 'displayName'; employeeid = 'employeeId'
+    employeehiredate = 'employeeHireDate'; employeetype = 'employeeType'; facsimiletelephonenumber = 'faxNumber'
+    givenname = 'givenName'; jobtitle = 'jobTitle'; mail = 'mail'; mailnickname = 'mailNickname'; mobile = 'mobilePhone'
+    objectid = 'id'; onpremisesdistinguishedname = 'onPremisesDistinguishedName'; onpremisessecurityidentifier = 'onPremisesSecurityIdentifier'
+    onpremisessamaccountname = 'onPremisesSamAccountName'; passwordpolicies = 'passwordPolicies'
+    physicaldeliveryofficename = 'officeLocation'; postalcode = 'postalCode'; preferredlanguage = 'preferredLanguage'
+    state = 'state'; streetaddress = 'streetAddress'; surname = 'surname'; telephonenumber = 'businessPhones'
+    usagelocation = 'usageLocation'; userprincipalname = 'userPrincipalName'; usertype = 'userType'
+    othermails = 'otherMails'; proxyaddresses = 'proxyAddresses'
+}
+$script:DynGroupCache = $null   # alle dynamische groepen van de tenant, 1x per Graph-verbinding
+$script:DynState      = @{ Loaded = $false; Rows = @(); User = $null; MemberIds = $null; Plans = @() }
+$script:DynColumns    = @('Groep', 'Lid', 'Soort', 'Regel', 'Verwerking', 'Mail', 'Id', 'Sort')
+
+function Reset-DynState {
+    $script:DynState = @{ Loaded = $false; Rows = @(); User = $null; MemberIds = $null; Plans = @() }
+    if ($script:DynGrid) { $script:DynGrid.ItemsSource = $null }
+    if ($script:LblDyn) { $script:LblDyn.Text = '' }
+    if ($script:TxtDynDetail) { $script:TxtDynDetail.Text = '' }
+}
+
+function Get-DynGroupKind {
+    param($G)
+    $types = @($G.groupTypes)
+    if ($types -contains 'Unified') { return 'Microsoft 365' }
+    if ($G.securityEnabled -and $G.mailEnabled) { return 'Beveiliging (mail)' }
+    if ($G.securityEnabled) { return 'Beveiliging' }
+    return 'Distributie'
+}
+
+function Get-AllDynamicGroups {
+    if ($null -ne $script:DynGroupCache) { return ,$script:DynGroupCache }
+    $sel = 'id,displayName,groupTypes,membershipRule,membershipRuleProcessingState,mail,mailEnabled,securityEnabled'
+    $uri = "$($script:GraphRoot)/groups?`$filter=groupTypes/any(c:c eq 'DynamicMembership')&`$select=$sel&`$count=true&`$top=999"
+    $script:DynGroupCache = Get-GraphPaged -Uri $uri -Headers @{ ConsistencyLevel = 'eventual' }
+    return ,$script:DynGroupCache
+}
+
+function Load-DynTab {
+    if (-not $script:CurrentUser) { return }
+    $id = $script:CurrentUserId
+    Enter-Busy "Dynamische groepen ophalen..."
+    try {
+        # 1. Alle groepen waar de gebruiker direct lid van is (ook nodig voor memberOf-regels)
+        $mUri = "$($script:GraphRoot)/users/$id/memberOf/microsoft.graph.group?`$select=id,displayName,groupTypes&`$count=true&`$top=999"
+        $memberOf = Get-GraphPaged -Uri $mUri -Headers @{ ConsistencyLevel = 'eventual' }
+        $memberIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($g in $memberOf) { [void]$memberIds.Add([string]$g.id) }
+
+        # 2. Alle dynamische groepen van de tenant
+        $all = Get-AllDynamicGroups
+
+        # 3. Eigenschappen van de gebruiker die in de regels voorkomen
+        $props = @($script:DynAttrMap.Values) + @('onPremisesExtensionAttributes', 'assignedPlans')
+        $ext = @($all | ForEach-Object { [regex]::Matches([string]$_.membershipRule, '(?i)\buser\.(extension_[0-9a-f]{32}_\w+)') } |
+                 ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        $base = ($props | Sort-Object -Unique) -join ','
+        $u = $null
+        if ($ext.Count -gt 0) {
+            try { $u = Invoke-Graph "$($script:GraphRoot)/users/$($id)?`$select=$base,$($ext -join ',')" -Quiet }
+            catch { Write-Log "Extensie-attributen konden niet worden opgehaald, verder zonder" "warning" }
+        }
+        if (-not $u) { $u = Invoke-Graph "$($script:GraphRoot)/users/$($id)?`$select=$base" }
+
+        $rows = New-Object System.Collections.ArrayList
+        $devices = 0
+        foreach ($g in $all) {
+            $rule = [string]$g.membershipRule
+            # Apparaatgroepen kunnen geen gebruikers bevatten
+            if ($rule -match '(?i)\bdevice\.' -and $rule -notmatch '(?i)\buser\.') { $devices++; continue }
+            $isMember = $memberIds.Contains([string]$g.id)
+            $state = switch ([string]$g.membershipRuleProcessingState) { 'On' { 'Aan' } 'Paused' { 'Gepauzeerd' } default { [string]$g.membershipRuleProcessingState } }
+            [void]$rows.Add(@{
+                Groep = $g.displayName; Lid = $(if ($isMember) { 'Ja' } else { 'Nee' }); Soort = Get-DynGroupKind $g
+                Regel = ($rule -replace '\s+', ' ').Trim(); Verwerking = $state; Mail = [string]$g.mail; Id = [string]$g.id
+                Sort = "$(if ($isMember) { '0' } else { '1' })$($g.displayName)"
+            })
+        }
+        $script:DynState = @{ Loaded = $true; Rows = @($rows | Sort-Object { $_.Sort }); User = $u; MemberIds = $memberIds; Devices = $devices; Total = $all.Count }
+        Show-DynGrid
+        $n = @($rows | Where-Object { $_.Lid -eq 'Ja' }).Count
+        Write-Log "Dynamische groepen voor $($script:CurrentUser.userPrincipalName): lid van $n van $($rows.Count)" "success"
+        Set-Status "Dynamische groepen geladen" "success"
+    }
+    catch {
+        Set-Status "Dynamische groepen ophalen mislukt" "error"
+        $msg = "$_"
+        if ($msg -match 'Insufficient privileges|Authorization_RequestDenied|403') {
+            $msg += "`n`nDe Graph-verbinding mist waarschijnlijk de scope Group.Read.All. Klik op 'Graph opnieuw' en geef toestemming."
+        }
+        Show-Msg "Dynamische groepen ophalen mislukt:`n$msg" "Fout" "OK" "Error" | Out-Null
+    }
+    finally { Exit-Busy }
+}
+
+function Show-DynGrid {
+    if (-not $script:DynState.Loaded) { return }
+    $onlyMember = [bool]$script:ChkDynOnlyMember.IsChecked
+    $f = $script:TxtDynFilter.Text.Trim()
+    $rows = @($script:DynState.Rows | Where-Object {
+        (-not $onlyMember -or $_.Lid -eq 'Ja') -and
+        (-not $f -or $_.Groep -like "*$f*" -or $_.Regel -like "*$f*" -or $_.Mail -like "*$f*")
+    })
+    Set-GridRows $script:DynGrid $script:DynColumns $rows
+    $all = $script:DynState.Rows
+    $n = @($all | Where-Object { $_.Lid -eq 'Ja' }).Count
+    $txt = "Lid van $n van de $($all.Count) dynamische gebruikersgroep(en)"
+    if ($script:DynState.Devices) { $txt += " ($($script:DynState.Devices) apparaatgroep(en) niet getoond)" }
+    if ($rows.Count -ne $all.Count) { $txt += " - $($rows.Count) zichtbaar" }
+    $script:LblDyn.Text = $txt
+    $script:TxtDynDetail.Text = "Selecteer een groep om de regel en de waarden van deze gebruiker te zien."
+}
+
+function Get-DynUserValue {
+    # Waarde van een regel-attribuut (bijv. 'department') bij de huidige gebruiker
+    param($User, [string]$Attr)
+    $a = $Attr.ToLower()
+    if ($a -match '^extensionattribute(\d{1,2})$') {
+        $ea = $User['onPremisesExtensionAttributes']
+        if ($ea) { return [string]$ea["extensionAttribute$($Matches[1])"] }
+        return ''
+    }
+    if ($a -like 'extension_*') {
+        foreach ($k in @($User.Keys)) { if ($k -ieq $Attr) { return (@($User[$k]) -join '; ') } }
+        return '(niet ingevuld)'
+    }
+    if ($script:DynAttrMap.ContainsKey($a)) {
+        $v = $User[$script:DynAttrMap[$a]]
+        if ($null -eq $v) { return '' }
+        if ($v -is [System.Collections.IEnumerable] -and $v -isnot [string]) { return (@($v) -join '; ') }
+        return [string]$v
+    }
+    return $null
+}
+
+function Show-DynDetail {
+    $item = $script:DynGrid.SelectedItem
+    if (-not $item) { return }
+    $row = $item.Row
+    $u = $script:DynState.User
+    $rule = [string]$row['Regel']
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("Groep:      $($row['Groep'])   ($($row['Soort']))")
+    [void]$sb.AppendLine("Lid:        $($row['Lid'])        Verwerking: $($row['Verwerking'])")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("Regel:")
+    [void]$sb.AppendLine("  $rule")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("Waarden van $($script:CurrentUser.userPrincipalName):")
+
+    $attrs = @([regex]::Matches($rule, '(?i)\buser\.(\w+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+    foreach ($attr in $attrs) {
+        $a = $attr.ToLower()
+        if ($a -eq 'memberof') {
+            $ids = @([regex]::Matches($rule, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            foreach ($gid in $ids) {
+                $isM = $script:DynState.MemberIds.Contains($gid)
+                [void]$sb.AppendLine("  user.memberOf  groep $gid : $(if ($isM) { 'lid' } else { 'GEEN lid' })")
+            }
+            continue
+        }
+        if ($a -eq 'assignedplans') {
+            $plans = @($u['assignedPlans'])
+            $ids = @([regex]::Matches($rule, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+            foreach ($spId in $ids) {
+                $p = @($plans | Where-Object { [string]$_.servicePlanId -eq $spId })
+                $st = if ($p.Count) { (@($p | ForEach-Object { "$($_.service) - $($_.capabilityStatus)" }) | Sort-Object -Unique) -join ', ' } else { 'niet toegewezen' }
+                [void]$sb.AppendLine("  user.assignedPlans  servicePlanId $spId : $st")
+            }
+            if ($ids.Count -eq 0) { [void]$sb.AppendLine("  user.assignedPlans : $($plans.Count) plan(nen) toegewezen") }
+            continue
+        }
+        $v = Get-DynUserValue $u $attr
+        if ($null -eq $v) { [void]$sb.AppendLine("  user.$attr = (niet opgehaald)") }
+        elseif ($v -eq '') { [void]$sb.AppendLine("  user.$attr = (leeg)") }
+        else { [void]$sb.AppendLine("  user.$attr = `"$v`"") }
+    }
+    if ($attrs.Count -eq 0) { [void]$sb.AppendLine("  (geen user-attributen gevonden in de regel)") }
+    if ($row['Verwerking'] -ne 'Aan') {
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("Let op: regelverwerking staat niet aan - het lidmaatschap wordt niet bijgewerkt.")
+    }
+    $script:TxtDynDetail.Text = $sb.ToString()
+}
+
+function Open-DynInEntra {
+    $item = $script:DynGrid.SelectedItem
+    if (-not $item) { Show-Msg "Selecteer eerst een groep." "Openen in Entra" | Out-Null; return }
+    $gid = [string]$item.Row['Id']
+    $tenant = (Get-MgContext).TenantId
+    $url = "https://entra.microsoft.com/$tenant/#view/Microsoft_AAD_IAM/GroupDetailsMenuBlade/~/Overview/groupId/$gid"
+    Start-Process $url
+}
+
+function Copy-DynToClipboard {
+    if (-not $script:DynState.Loaded) { return }
+    $rows = @($script:DynGrid.ItemsSource | ForEach-Object { $_.Row })
+    $lines = @("Groep`tLid`tSoort`tVerwerking`tMail`tRegel")
+    foreach ($r in $rows) { $lines += "$($r['Groep'])`t$($r['Lid'])`t$($r['Soort'])`t$($r['Verwerking'])`t$($r['Mail'])`t$($r['Regel'])" }
+    [System.Windows.Clipboard]::SetText(($lines -join "`r`n"))
+    Set-Status "$($rows.Count) regel(s) gekopieerd - plakken in Excel" "success"
+}
+
+#endregion
+
 #region --- Bulk: Entra ---
 
 function Invoke-BulkPickManager {
@@ -5162,6 +5379,35 @@ $script:MainXaml = @'
               </DataGrid>
             </DockPanel>
           </TabItem>
+
+          <TabItem x:Name="TabDyn" Header="Dynamische groepen" Padding="14,6">
+            <DockPanel Margin="8">
+              <StackPanel DockPanel.Dock="Top">
+                <TextBlock Style="{StaticResource Hint}"
+                           Text="Dynamische Entra-groepen (beveiliging en Microsoft 365) waar deze gebruiker via een lidmaatschapsregel in zit. Vink 'Alleen waar lid' uit om alle dynamische gebruikersgroepen te zien, ook waar de gebruiker (nog) niet in valt. Selecteer een groep om de regel naast de huidige waarden van de gebruiker te zien. Na een wijziging van een attribuut kan het enkele minuten duren voordat Entra het lidmaatschap bijwerkt."/>
+                <WrapPanel>
+                  <Button x:Name="BtnDynRefresh" Content="Vernieuwen"/>
+                  <CheckBox x:Name="ChkDynOnlyMember" Content="Alleen waar lid" IsChecked="True" VerticalAlignment="Center" Margin="8,0,16,6"/>
+                  <TextBlock Text="Filter:" VerticalAlignment="Center" Margin="0,0,6,6"/>
+                  <TextBox x:Name="TxtDynFilter" Width="220" Margin="0,0,12,6" ToolTip="Zoekt in groepsnaam, regel en mailadres"/>
+                  <Button x:Name="BtnDynOpen" Content="Openen in Entra"/>
+                  <Button x:Name="BtnDynCopy" Content="Kopi&#235;ren (Excel)" Style="{StaticResource BtnGray}"/>
+                </WrapPanel>
+                <TextBlock x:Name="LblDyn" Margin="0,0,0,6" FontWeight="SemiBold"/>
+              </StackPanel>
+              <TextBox x:Name="TxtDynDetail" DockPanel.Dock="Bottom" Height="190" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="Wrap"
+                       VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" Background="#FAFAFA"/>
+              <DataGrid x:Name="DynGrid" SelectionMode="Single">
+                <DataGrid.Columns>
+                  <DataGridTextColumn Header="Groep"      Binding="{Binding Groep}"      Width="2*"  ElementStyle="{StaticResource CellText}"/>
+                  <DataGridTextColumn Header="Lid"        Binding="{Binding Lid}"        Width="50"  ElementStyle="{StaticResource CellText}"/>
+                  <DataGridTextColumn Header="Soort"      Binding="{Binding Soort}"      Width="130" ElementStyle="{StaticResource CellText}"/>
+                  <DataGridTextColumn Header="Verwerking" Binding="{Binding Verwerking}" Width="90"  ElementStyle="{StaticResource CellText}"/>
+                  <DataGridTextColumn Header="Regel"      Binding="{Binding Regel}"      Width="3*"  ElementStyle="{StaticResource CellText}"/>
+                </DataGrid.Columns>
+              </DataGrid>
+            </DockPanel>
+          </TabItem>
         </TabControl>
 
         <!-- ===== Bulk (meerdere gebruikers) ===== -->
@@ -5999,6 +6245,7 @@ function New-MainWindow {
         'CmbFolder', 'BtnFolderRefresh', 'LblFolderPath', 'FolderContent', 'FolderGrid', 'CmbRights', 'ChkDelegate', 'ChkPrivate',
         'BtnFolderAdd', 'BtnFolderSet', 'BtnFolderRemove',
         'BtnScan', 'ChkScanShared', 'ChkScanSob', 'LblScan', 'ScanGrid', 'BtnScanRemove',
+        'TabDyn', 'BtnDynRefresh', 'ChkDynOnlyMember', 'TxtDynFilter', 'BtnDynOpen', 'BtnDynCopy', 'LblDyn', 'DynGrid', 'TxtDynDetail',
         'BulkTabs', 'BtnBulkEntraApply', 'BtnBulkEntraClear', 'CmbBulkAccount', 'ChkBulkMgr', 'TxtBulkMgr', 'BtnBulkMgrPick', 'BtnBulkMgrClear',
         'RbMbxA', 'RbMbxB', 'LblBulkMbxTarget', 'BtnBulkMbxPick', 'TxtBulkMbxTarget', 'ChkBFull', 'ChkBAuto', 'ChkBSendAs', 'ChkBSob', 'BtnBulkMbxGrant', 'BtnBulkMbxRevoke',
         'RbFolA', 'RbFolB', 'RbFolC', 'BulkFolTargetPanel', 'LblBulkFolTarget', 'BtnBulkFolPick', 'TxtBulkFolTarget', 'CmbBulkFolder', 'CmbBulkRights',
@@ -6059,6 +6306,7 @@ function New-MainWindow {
         if ($ok) {
             $ctx = Get-MgContext
             $script:GraphConnected = $true
+            $script:DynGroupCache = $null
             $script:LblGraph.Text = "Graph: $($ctx.Account)"
             $script:LblGraph.Foreground = New-Brush "#90EE90"
             $script:BtnConnectGraph.Content = "Graph opnieuw"
@@ -6168,6 +6416,14 @@ function New-MainWindow {
     # --- Toegang tot andere mailboxen ---
     $script:BtnScan.Add_Click({ if ($script:CurrentUser) { Invoke-AccessScan } })
     $script:BtnScanRemove.Add_Click({ Invoke-ScanRemove })
+
+    # --- Dynamische groepen ---
+    $script:BtnDynRefresh.Add_Click({ if ($script:CurrentUser) { $script:DynGroupCache = $null; Reset-DynState; Load-DynTab } })
+    $script:ChkDynOnlyMember.Add_Click({ Show-DynGrid })
+    $script:TxtDynFilter.Add_TextChanged({ Show-DynGrid })
+    $script:DynGrid.Add_SelectionChanged({ if ($_.OriginalSource -eq $this) { Show-DynDetail } })
+    $script:BtnDynOpen.Add_Click({ Open-DynInEntra })
+    $script:BtnDynCopy.Add_Click({ Copy-DynToClipboard })
 
     # --- Bulk ---
     $script:BtnBulkEntraApply.Add_Click({ Invoke-BulkEntra })
