@@ -28,6 +28,10 @@
     Dynamisch:    per gebruiker de dynamische Entra-groepen waar die lid van
                   is (of alle, met Lid ja/nee), met de regel naast de huidige
                   attribuutwaarden van de gebruiker (ook memberOf/assignedPlans).
+                  Knop 'Dynamische groepen...': alle dynamische groepen van de
+                  tenant, zoeken op domein/tekst of per Entra-veld uit de regel
+                  (bijv. user.department, extensionAttribute3, device.deviceOSType),
+                  met leden per groep, kopieren en CSV-export.
     Doorsturen:   overzicht van alle mailboxen in de tenant met doorsturen,
                   met export en 'uitzetten voor selectie'.
     Ontvangers:   alles met een mailadres (mailboxen, M365-groepen, distributie-
@@ -3931,6 +3935,213 @@ function Copy-DynToClipboard {
     Set-Status "$($rows.Count) regel(s) gekopieerd - plakken in Excel" "success"
 }
 
+# Alle velden die in een dynamische lidmaatschapsregel kunnen (schrijfwijze zoals in de regel)
+$script:DynRuleFields = @(
+    'user.accountEnabled', 'user.assignedPlans', 'user.city', 'user.companyName', 'user.country', 'user.department',
+    'user.dirSyncEnabled', 'user.displayName', 'user.employeeHireDate', 'user.employeeId', 'user.facsimileTelephoneNumber',
+    'user.givenName', 'user.jobTitle', 'user.mail', 'user.mailNickName', 'user.memberOf', 'user.mobile', 'user.objectId',
+    'user.onPremisesDistinguishedName', 'user.onPremisesSamAccountName', 'user.onPremisesSecurityIdentifier', 'user.otherMails',
+    'user.passwordPolicies', 'user.physicalDeliveryOfficeName', 'user.postalCode', 'user.preferredLanguage', 'user.proxyAddresses',
+    'user.sipProxyAddress', 'user.state', 'user.streetAddress', 'user.surname', 'user.telephoneNumber', 'user.usageLocation',
+    'user.userPrincipalName', 'user.userType'
+) + @(1..15 | ForEach-Object { "user.extensionAttribute$_" }) + @(
+    'device.accountEnabled', 'device.deviceCategory', 'device.deviceId', 'device.deviceManagementAppId', 'device.deviceManufacturer',
+    'device.deviceModel', 'device.deviceOSType', 'device.deviceOSVersion', 'device.deviceOwnership', 'device.devicePhysicalIds',
+    'device.deviceTrustType', 'device.displayName', 'device.enrollmentProfileName', 'device.isRooted', 'device.managementType',
+    'device.memberOf', 'device.objectId', 'device.profileType', 'device.systemLabels'
+) + @(1..15 | ForEach-Object { "device.extensionAttribute$_" })
+
+function Get-DynRuleClauses {
+    # Splitst een regel in onderdelen: Field (user.x), Op (-eq), Value (tekst rechts).
+    # Bij -any/-all (memberOf, assignedPlans, proxyAddresses) is Value het deel tussen haakjes.
+    param([string]$Rule)
+    $out = @()
+    $rx = '(?i)\b(user|device)\.(\w+)\s+(-not\s*)?-(\w+)\s*(\((?:[^()]|\([^()]*\))*\)|\[[^\]]*\]|"[^"]*"|''[^'']*''|\S+)'
+    foreach ($m in [regex]::Matches($Rule, $rx)) {
+        $out += [pscustomobject]@{
+            Field = "$($m.Groups[1].Value.ToLower()).$($m.Groups[2].Value)"
+            Op    = "$($m.Groups[3].Value)-$($m.Groups[4].Value)"
+            Value = $m.Groups[5].Value.Trim('"', "'")
+            Text  = $m.Value
+        }
+    }
+    return $out
+}
+
+function Show-DynGroupOverview {
+    # Alle dynamische groepen van de tenant, doorzoekbaar op naam, mailadres en
+    # regel (bijv. een domein, afdeling of attribuut), los van een gebruiker.
+    # Handlers vuren tijdens ShowDialog(), dus lokale variabelen zijn bereikbaar.
+    if (-not $script:GraphConnected) { Show-Msg "Verbind eerst met Graph." "Dynamische groepen" | Out-Null; return }
+    $w = ConvertFrom-Xaml ($script:DynOverviewXaml.Replace('{{STYLES}}', $script:StylesXaml))
+    $w.Owner = $script:Window
+    $c = @{}
+    foreach ($n in 'DG_TxtSearch', 'DG_CmbField', 'DG_ChkDevices', 'DG_ChkPaused', 'DG_BtnLoad', 'DG_LblStatus', 'DG_Grid', 'DG_TxtRule',
+                   'DG_BtnMembers', 'DG_LblMembers', 'DG_MemberGrid', 'DG_BtnOpen', 'DG_BtnCopy', 'DG_BtnExport', 'DG_BtnCopyMembers') { $c[$n] = $w.FindName($n) }
+    $state = @{ Table = $null; All = @(); Members = @() }
+    $cols = @('Groep', 'Soort', 'Doel', 'Verwerking', 'Treffer', 'Regel', 'Mail', 'Id')
+    $anyField = '(alle velden + groepsnaam)'
+
+    $fillFields = {
+        # Velden in gebruik bovenaan (met aantal groepen), daarna de rest
+        $used = @{}
+        foreach ($r in $state.All) { foreach ($f in @($r.Clauses | ForEach-Object { $_.Field } | Sort-Object -Unique)) { $k = $f.ToLower(); $used[$k] = 1 + [int]$used[$k] } }
+        $names = [System.Collections.Generic.List[string]]::new()
+        foreach ($f in $script:DynRuleFields) { $names.Add($f) }
+        foreach ($r in $state.All) { foreach ($f in @($r.Clauses | ForEach-Object { $_.Field })) { if (-not ($names | Where-Object { $_ -ieq $f })) { $names.Add($f) } } }
+        $items = @([pscustomobject]@{ Label = $anyField; Field = '' })
+        $items += @($names | Where-Object { $used[$_.ToLower()] } | Sort-Object | ForEach-Object { [pscustomobject]@{ Label = "$_  ($($used[$_.ToLower()]) groep(en))"; Field = $_ } })
+        $items += @($names | Where-Object { -not $used[$_.ToLower()] } | Sort-Object | ForEach-Object { [pscustomobject]@{ Label = "$_  (niet gebruikt)"; Field = $_ } })
+        $prev = if ($c.DG_CmbField.SelectedItem) { [string]$c.DG_CmbField.SelectedItem.Field } else { '' }
+        $c.DG_CmbField.ItemsSource = $items
+        $idx = 0
+        for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Field -eq $prev) { $idx = $i; break } }
+        $c.DG_CmbField.SelectedIndex = $idx
+    }
+    $applyFilter = {
+        if (-not $state.All) { return }
+        $terms = @($c.DG_TxtSearch.Text.Trim() -split '\s+' | Where-Object { $_ })
+        # SelectedItem i.p.v. SelectedValue: die laatste is in SelectionChanged nog niet bijgewerkt
+        $field = if ($c.DG_CmbField.SelectedItem) { [string]$c.DG_CmbField.SelectedItem.Field } else { '' }
+        $devices = [bool]$c.DG_ChkDevices.IsChecked
+        if ($field -like 'device.*') { $devices = $true }
+        $rows = foreach ($r in $state.All) {
+            if (-not $devices -and $r.Doel -eq 'Apparaten') { continue }
+            if ($c.DG_ChkPaused.IsChecked -and $r.Verwerking -eq 'Aan') { continue }
+            if ($field) {
+                # Alleen onderdelen van de regel over dit veld; zoektekst in de waarde ervan
+                $hits = @($r.Clauses | Where-Object { $_.Field -ieq $field })
+                if ($hits.Count -eq 0) { continue }
+                $hay = ($hits | ForEach-Object { $_.Value }) -join ' '
+                $ok = $true
+                foreach ($t in $terms) { if ($hay.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { $ok = $false; break } }
+                if (-not $ok) { continue }
+                $r.Treffer = ($hits | ForEach-Object { $_.Text -replace '\s+', ' ' }) -join '  |  '
+            }
+            else {
+                $hay = "$($r.Groep) $($r.Regel) $($r.Mail)"
+                $ok = $true
+                foreach ($t in $terms) { if ($hay.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { $ok = $false; break } }
+                if (-not $ok) { continue }
+                $r.Treffer = $(if ($terms) { (@($r.Clauses | Where-Object { $cl = $_; @($terms | Where-Object { $cl.Text.IndexOf($_, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0 } | ForEach-Object { $_.Text -replace '\s+', ' ' }) -join '  |  ') } else { '' })
+            }
+            $r
+        }
+        $state.Table = Set-GridRows $c.DG_Grid $cols @($rows) -PassThru
+        $txt = "$($state.Table.Rows.Count) van $($state.All.Count) dynamische groep(en)"
+        if ($field) { $txt += " met $field" }
+        $c.DG_LblStatus.Text = $txt
+    }
+    $load = {
+        param([bool]$Fresh)
+        $w.Cursor = [System.Windows.Input.Cursors]::Wait
+        try {
+            $c.DG_LblStatus.Text = "Dynamische groepen ophalen..."; Update-UI
+            if ($Fresh) { $script:DynGroupCache = $null }
+            $rows = foreach ($g in (Get-AllDynamicGroups)) {
+                $rule = [string]$g.membershipRule
+                $isDev = ($rule -match '(?i)\bdevice\.' -and $rule -notmatch '(?i)\buser\.')
+                @{
+                    Groep = $g.displayName; Soort = Get-DynGroupKind $g; Doel = $(if ($isDev) { 'Apparaten' } else { 'Gebruikers' })
+                    Verwerking = switch ([string]$g.membershipRuleProcessingState) { 'On' { 'Aan' } 'Paused' { 'Gepauzeerd' } default { [string]$g.membershipRuleProcessingState } }
+                    Regel = ($rule -replace '\s+', ' ').Trim(); Mail = [string]$g.mail; Id = [string]$g.id
+                    Clauses = @(Get-DynRuleClauses $rule); Treffer = ''
+                }
+            }
+            $state.All = @($rows | Sort-Object { $_.Groep })
+            & $fillFields
+            & $applyFilter
+            Write-Log "Dynamische groepen: $($state.All.Count) geladen" "success"
+        }
+        catch {
+            $c.DG_LblStatus.Text = "Ophalen mislukt"
+            $msg = "$_"
+            if ($msg -match 'Insufficient privileges|Authorization_RequestDenied|403') { $msg += "`n`nDe Graph-verbinding mist waarschijnlijk Group.Read.All. Klik op 'Graph opnieuw'." }
+            Show-Msg "Ophalen mislukt:`n$msg" "Fout" "OK" "Error" | Out-Null
+        }
+        finally { $w.Cursor = $null }
+    }
+    $selRow = { $i = $c.DG_Grid.SelectedItem; if ($i) { return $i.Row } else { return $null } }
+    $loadMembers = {
+        $row = & $selRow
+        if (-not $row) { return }
+        $w.Cursor = [System.Windows.Input.Cursors]::Wait
+        try {
+            $c.DG_LblMembers.Text = "Leden ophalen..."; Update-UI
+            $uri = "$($script:GraphRoot)/groups/$($row['Id'])/members?`$select=id,displayName,userPrincipalName,mail,accountEnabled&`$top=999"
+            $m = Get-GraphPaged -Uri $uri
+            $rows = foreach ($x in $m) {
+                $type = ([string]$x['@odata.type']) -replace '#microsoft\.graph\.', ''
+                @{ Naam = $x.displayName; UPN = $(if ($x.userPrincipalName) { $x.userPrincipalName } else { $x.mail })
+                   Type = $(switch ($type) { 'user' { 'Gebruiker' } 'device' { 'Apparaat' } default { $type } })
+                   Status = $(if ($null -eq $x.accountEnabled) { '' } elseif ($x.accountEnabled) { 'Actief' } else { 'Uitgeschakeld' }) }
+            }
+            $state.Members = @($rows | Sort-Object { $_.Naam })
+            Set-GridRows $c.DG_MemberGrid @('Naam', 'UPN', 'Type', 'Status') $state.Members
+            $c.DG_LblMembers.Text = "$($state.Members.Count) lid/leden in '$($row['Groep'])'"
+            $c.DG_BtnCopyMembers.IsEnabled = ($state.Members.Count -gt 0)
+        }
+        catch {
+            $c.DG_LblMembers.Text = "Leden ophalen mislukt"
+            Show-Msg "Leden ophalen mislukt:`n$_" "Fout" "OK" "Error" | Out-Null
+        }
+        finally { $w.Cursor = $null }
+    }
+
+    $c.DG_TxtSearch.Add_TextChanged($applyFilter)
+    $c.DG_CmbField.Add_SelectionChanged($applyFilter)
+    $c.DG_ChkDevices.Add_Click($applyFilter)
+    $c.DG_ChkPaused.Add_Click($applyFilter)
+    $c.DG_BtnLoad.Add_Click({ & $load $true })
+    $c.DG_Grid.Add_SelectionChanged({
+        if ($_.OriginalSource -ne $this) { return }
+        $row = & $selRow
+        $c.DG_MemberGrid.ItemsSource = $null
+        $c.DG_BtnCopyMembers.IsEnabled = $false
+        $state.Members = @()
+        if (-not $row) { $c.DG_TxtRule.Text = ''; $c.DG_LblMembers.Text = ''; return }
+        $c.DG_TxtRule.Text = "$($row['Groep'])  ($($row['Soort']), verwerking: $($row['Verwerking']))`r`n`r`n$($row['Regel'])"
+        $c.DG_LblMembers.Text = "Klik op 'Leden tonen' om de leden van deze groep op te halen."
+    })
+    $c.DG_Grid.Add_MouseDoubleClick({ & $loadMembers })
+    $c.DG_BtnMembers.Add_Click({ & $loadMembers })
+    $c.DG_BtnOpen.Add_Click({
+        $row = & $selRow
+        if (-not $row) { Show-Msg "Selecteer eerst een groep." "Openen in Entra" | Out-Null; return }
+        Start-Process "https://entra.microsoft.com/$((Get-MgContext).TenantId)/#view/Microsoft_AAD_IAM/GroupDetailsMenuBlade/~/Overview/groupId/$($row['Id'])"
+    })
+    $c.DG_BtnCopy.Add_Click({
+        if (-not $state.Table) { return }
+        $lines = @("Groep`tSoort`tDoel`tVerwerking`tMail`tRegel")
+        foreach ($v in $state.Table.DefaultView) { $r = $v.Row; $lines += "$($r['Groep'])`t$($r['Soort'])`t$($r['Doel'])`t$($r['Verwerking'])`t$($r['Mail'])`t$($r['Regel'])" }
+        [System.Windows.Clipboard]::SetText(($lines -join "`r`n"))
+        $c.DG_LblStatus.Text = "$($lines.Count - 1) groep(en) gekopieerd - plakken in Excel"
+    })
+    $c.DG_BtnCopyMembers.Add_Click({
+        $lines = @("Naam`tUPN`tType`tStatus")
+        foreach ($m in $state.Members) { $lines += "$($m.Naam)`t$($m.UPN)`t$($m.Type)`t$($m.Status)" }
+        [System.Windows.Clipboard]::SetText(($lines -join "`r`n"))
+        $c.DG_LblMembers.Text = "$($state.Members.Count) lid/leden gekopieerd - plakken in Excel"
+    })
+    $c.DG_BtnExport.Add_Click({
+        if (-not $state.Table) { return }
+        $d = New-Object Microsoft.Win32.SaveFileDialog
+        $d.Filter = "CSV (*.csv)|*.csv"
+        $d.FileName = "Dynamische-groepen-$(Get-Date -Format 'yyyyMMdd-HHmm').csv"
+        if (-not $d.ShowDialog($w)) { return }
+        try {
+            $state.Table.DefaultView | ForEach-Object {
+                $r = $_.Row
+                [pscustomobject]@{ Groep = $r['Groep']; Soort = $r['Soort']; Doel = $r['Doel']; Verwerking = $r['Verwerking']; Mail = $r['Mail']; Regel = $r['Regel']; Id = $r['Id'] }
+            } | Export-Csv -Path $d.FileName -NoTypeInformation -Delimiter ';' -Encoding UTF8
+            $c.DG_LblStatus.Text = "Geexporteerd naar $($d.FileName)"
+        }
+        catch { Show-Msg "Exporteren mislukt:`n$_" "Fout" "OK" "Error" | Out-Null }
+    })
+    $w.Add_ContentRendered({ & $load $false; [void]$c.DG_TxtSearch.Focus() })
+    [void]$w.ShowDialog()
+}
+
 #endregion
 
 #region --- Bulk: Entra ---
@@ -5092,6 +5303,8 @@ $script:MainXaml = @'
                       ToolTip="Alle mailboxen in de tenant waarop doorsturen is ingesteld (intern en extern), met export en uitzetten voor selectie."/>
               <Button x:Name="BtnRcptOverview" Content="Alle ontvangers..." Padding="10,4"
                       ToolTip="Alles met een mailadres: mailboxen, Microsoft 365-groepen, distributielijsten, beveiligingsgroepen, contactpersonen en gasten. Met aliassen, leden per groep en export."/>
+              <Button x:Name="BtnDynOverview" Content="Dynamische groepen..." Padding="10,4"
+                      ToolTip="Alle dynamische Entra-groepen van de tenant. Zoeken op domein, afdeling, attribuut of naam in de lidmaatschapsregel, met leden per groep."/>
               <Button x:Name="BtnNewGroup" Content="Nieuwe groep / lijst..." Style="{StaticResource BtnGreen}" Padding="10,4"
                       ToolTip="Distributielijst, beveiligingsgroep met e-mail, Microsoft 365-groep, dynamische distributielijst of ruimtelijst aanmaken (via de wachtrij). Vereist Exchange-verbinding."/>
             </WrapPanel>
@@ -5705,6 +5918,75 @@ $script:FwdOverviewXaml = @'
 </Window>
 '@
 
+$script:DynOverviewXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Dynamische groepen - hele tenant" Width="1300" Height="800" MinWidth="900" MinHeight="520" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" Background="#F5F5F5" FontFamily="Segoe UI" FontSize="12">
+  <Window.Resources>
+{{STYLES}}
+  </Window.Resources>
+  <DockPanel Margin="14">
+    <StackPanel DockPanel.Dock="Top">
+      <TextBlock Style="{StaticResource Hint}"
+                 Text="Alle dynamische Entra-groepen van de tenant. Zoek op een domein (bijv. contoso.nl), afdeling, attribuut (bijv. extensionAttribute1) of groepsnaam: er wordt gezocht in naam, mailadres en lidmaatschapsregel. Meerdere woorden = alle woorden moeten voorkomen. Dubbelklik op een groep of klik 'Leden tonen' voor de huidige leden."/>
+      <WrapPanel>
+        <TextBlock Text="Veld:" VerticalAlignment="Center" Margin="0,0,6,6" FontWeight="SemiBold"/>
+        <ComboBox x:Name="DG_CmbField" Width="330" Margin="0,0,12,6" DisplayMemberPath="Label" MaxDropDownHeight="500"
+                  ToolTip="Kies een Entra-veld om alleen in de waarde van dat veld in de regels te zoeken. Velden die in deze tenant gebruikt worden staan bovenaan."/>
+        <TextBlock Text="Zoeken:" VerticalAlignment="Center" Margin="0,0,6,6" FontWeight="SemiBold"/>
+        <TextBox x:Name="DG_TxtSearch" Width="260" Margin="0,0,12,6"/>
+        <CheckBox x:Name="DG_ChkDevices" Content="Ook apparaatgroepen" VerticalAlignment="Center" Margin="0,0,12,6"/>
+        <CheckBox x:Name="DG_ChkPaused" Content="Alleen niet-actieve verwerking" VerticalAlignment="Center" Margin="0,0,12,6"/>
+        <Button x:Name="DG_BtnLoad" Content="Vernieuwen"/>
+        <TextBlock x:Name="DG_LblStatus" VerticalAlignment="Center" FontWeight="SemiBold" Margin="4,0,0,6"/>
+      </WrapPanel>
+    </StackPanel>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+      <Button DockPanel.Dock="Right" Content="Sluiten" Style="{StaticResource BtnGray}" IsCancel="True" Margin="8,0,0,6"/>
+      <Button x:Name="DG_BtnExport" DockPanel.Dock="Right" Content="Exporteren naar CSV..." Style="{StaticResource BtnGray}" Margin="8,0,0,6"/>
+      <Button x:Name="DG_BtnCopy" DockPanel.Dock="Right" Content="Kopi&#235;ren (Excel)" Style="{StaticResource BtnGray}" Margin="8,0,0,6"/>
+      <Button x:Name="DG_BtnOpen" Content="Openen in Entra" HorizontalAlignment="Left"/>
+    </DockPanel>
+    <Grid>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="3*"/>
+        <ColumnDefinition Width="6"/>
+        <ColumnDefinition Width="2*"/>
+      </Grid.ColumnDefinitions>
+      <DataGrid x:Name="DG_Grid" SelectionMode="Single">
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="Groep"      Binding="{Binding Groep}"      Width="2*"  ElementStyle="{StaticResource CellText}"/>
+          <DataGridTextColumn Header="Soort"      Binding="{Binding Soort}"      Width="120" ElementStyle="{StaticResource CellText}"/>
+          <DataGridTextColumn Header="Doel"       Binding="{Binding Doel}"       Width="80"  ElementStyle="{StaticResource CellText}"/>
+          <DataGridTextColumn Header="Verwerking" Binding="{Binding Verwerking}" Width="85"  ElementStyle="{StaticResource CellText}"/>
+          <DataGridTextColumn Header="Treffer"    Binding="{Binding Treffer}"    Width="2*"  ElementStyle="{StaticResource CellQueue}"/>
+          <DataGridTextColumn Header="Regel"      Binding="{Binding Regel}"      Width="3*"  ElementStyle="{StaticResource CellText}"/>
+        </DataGrid.Columns>
+      </DataGrid>
+      <GridSplitter Grid.Column="1" Width="6" HorizontalAlignment="Stretch" Background="Transparent"/>
+      <DockPanel Grid.Column="2">
+        <TextBox x:Name="DG_TxtRule" DockPanel.Dock="Top" Height="150" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                 FontFamily="Consolas" FontSize="12" Background="#FAFAFA" Margin="0,0,0,8"/>
+        <WrapPanel DockPanel.Dock="Top">
+          <Button x:Name="DG_BtnMembers" Content="Leden tonen"/>
+          <Button x:Name="DG_BtnCopyMembers" Content="Leden kopi&#235;ren" Style="{StaticResource BtnGray}" IsEnabled="False"/>
+        </WrapPanel>
+        <TextBlock x:Name="DG_LblMembers" DockPanel.Dock="Top" FontWeight="SemiBold" Margin="0,0,0,6" TextWrapping="Wrap"/>
+        <DataGrid x:Name="DG_MemberGrid">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="Naam"   Binding="{Binding Naam}"   Width="*"  ElementStyle="{StaticResource CellText}"/>
+            <DataGridTextColumn Header="UPN"    Binding="{Binding UPN}"    Width="*"  ElementStyle="{StaticResource CellText}"/>
+            <DataGridTextColumn Header="Type"   Binding="{Binding Type}"   Width="75" ElementStyle="{StaticResource CellText}"/>
+            <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="90" ElementStyle="{StaticResource CellText}"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </DockPanel>
+    </Grid>
+  </DockPanel>
+</Window>
+'@
+
 $script:RcptOverviewXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -6234,7 +6516,7 @@ function New-MainWindow {
 
     $names = @(
         'HeaderPanel', 'TxtTenant', 'LblGraph', 'LblExo', 'BtnConnectGraph', 'BtnConnectExo',
-        'MainArea', 'UserPanel', 'TxtSearch', 'BtnSearch', 'TxtFilter', 'ChkHideGuests', 'ChkOnlyEnabled', 'ChkOnlyFwd', 'CmbMbxType', 'BtnSelectAll', 'BtnOverview', 'BtnCsv', 'BtnFwdOverview', 'BtnRcptOverview', 'BtnNewGroup', 'LblUserCount', 'UserGrid',
+        'MainArea', 'UserPanel', 'TxtSearch', 'BtnSearch', 'TxtFilter', 'ChkHideGuests', 'ChkOnlyEnabled', 'ChkOnlyFwd', 'CmbMbxType', 'BtnSelectAll', 'BtnOverview', 'BtnCsv', 'BtnFwdOverview', 'BtnRcptOverview', 'BtnDynOverview', 'BtnNewGroup', 'LblUserCount', 'UserGrid',
         'LblUser', 'LblUserSub', 'LblUserQueue', 'SyncWarn', 'DetailTabs', 'TabEntra', 'TabMbx', 'TabFwd', 'TabFolder', 'TabScan',
         'BtnEntraSave', 'BtnEntraReset', 'LblEntraDirty', 'ChkAccountEnabled', 'TxtManager', 'BtnMgrPick', 'BtnMgrClear', 'TxtInfo',
         'BtnMbxRefresh', 'LblMbxInfo', 'MbxContent', 'MbxFullGrid', 'BtnFullAdd', 'ChkAutoMap', 'BtnFullRemove',
@@ -6359,6 +6641,7 @@ function New-MainWindow {
     $script:CmbMbxType.Add_SelectionChanged({ Update-UserFilter })
     $script:BtnFwdOverview.Add_Click({ Show-ForwardOverview })
     $script:BtnRcptOverview.Add_Click({ Show-RecipientOverview })
+    $script:BtnDynOverview.Add_Click({ Show-DynGroupOverview })
     $script:BtnNewGroup.Add_Click({
         # Invoke-Queue vraagt zelf om bevestiging (Nee = later via 'Alles uitvoeren')
         if (Show-NewGroupDialog) { Invoke-Queue }
