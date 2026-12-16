@@ -16,8 +16,17 @@
     dezelfde run wijzigt. Mislukte items blijven staan en worden bij de
     volgende run opnieuw geprobeerd.
 
-    Links: gebruikers laden (Microsoft Graph), filteren op naam/UPN/afdeling/
-    functie/bedrijf en 1 of meerdere gebruikers selecteren. Na verbinden met
+    Links: alles zoeken en laden: gebruikers (ook gedeelde/ruimte-mailboxen
+    en gasten), Entra-groepen (Microsoft 365, security, distributielijsten,
+    dynamic) en met Exchange ook contactpersonen; kolom en filter 'Soort'.
+    Een groep openen toont rechts gegevens, owners, membership rule en
+    leden (met Assigned/Dynamic en leden beheren via Exchange). Bulk,
+    Overzicht bewerken en CSV werken alleen op de gebruikers.
+    Gebruikers laden (Microsoft Graph), filteren op naam/UPN/afdeling/
+    functie/bedrijf en 1 of meerdere gebruikers selecteren. Zoeken en filteren
+    kan op meerdere termen tegelijk (; of , = of, spatie = en, -woord =
+    uitsluiten, @domein = op UPN/mailadres/alias) en via de knop 'Domein' op
+    1 of meer domeinen. Na verbinden met
     Exchange tonen de kolommen Mailbox (gebruiker/gedeeld/ruimte/apparatuur/
     geen) en Doorsturen de stand per account, met filter op mailboxtype.
 
@@ -48,7 +57,16 @@
                   365-groep, dynamische distributielijst of ruimtelijst aanmaken,
                   met eigenaren, leden (ook plakken) en instellingen (extern
                   mailen, verbergen, lid worden, privacy, filter). Via de wachtrij.
-    Bulk:         Entra eigenschappen, mailbox rechten en map rechten voor de
+    Entra-groep uit CSV: beveiligingsgroep of Microsoft 365-groep aanmaken
+                  (of bestaande Entra-groep kiezen) en vullen met accounts uit
+                  een CSV-kolom met mailadressen (UPN, mail of alias, ook
+                  gasten), met preview. Via de wachtrij, alleen Graph nodig.
+    Assigned / Dynamic: membership type van een Entra-groep omzetten.
+                  Assigned -> Dynamic met membership rule (rule builder of rule
+                  overnemen van andere Dynamic group, optioneel Paused);
+                  Dynamic -> Assigned (huidige leden blijven, oude rule in log).
+                  Met impactmelding en CSV-back-up van de leden. Via de wachtrij.
+    Bulk:        Entra eigenschappen, mailbox rechten en map rechten voor de
                   hele selectie.
     Overzicht:    tabel met Entra-velden van alle zichtbare (of geselecteerde)
                   gebruikers; waarden per cel aanpassen, plakken uit Excel of
@@ -64,7 +82,8 @@
       Install-Module Microsoft.Graph.Authentication -RequiredVersion 2.33.0 -Scope CurrentUser
       Install-Module ExchangeOnlineManagement -Scope CurrentUser
     Rollen: User Administrator (Entra) en Exchange Administrator (Exchange).
-    Graph-scopes: User.ReadWrite.All en Group.Read.All (dynamische groepen).
+    Graph-scopes: User.ReadWrite.All en Group.ReadWrite.All (dynamische groepen
+    lezen, Entra-groepen aanmaken/vullen; rol Groups Administrator of hoger).
 #>
 
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
@@ -83,7 +102,7 @@ Add-Type -AssemblyName System.Data
 #region --- Globale state ---
 
 $script:GraphRoot      = "https://graph.microsoft.com/v1.0"
-$script:GraphScopes    = @("User.ReadWrite.All", "Group.Read.All")
+$script:GraphScopes    = @("User.ReadWrite.All", "Group.ReadWrite.All")
 $script:Window         = $null
 $script:ExoConnected   = $false
 $script:GraphConnected = $false
@@ -105,6 +124,7 @@ $script:Loading         = $false
 $script:SuppressSel     = $false
 $script:ExoState        = @{}
 $script:UserTable       = $null
+$script:ObjState        = $null   # groep/contactpersoon die rechts getoond wordt
 $script:SelectedUsers   = @()
 $script:BulkManager     = $null
 $script:BulkMbxTarget   = $null
@@ -120,7 +140,11 @@ $script:ExoMsal         = $null   # MSAL-app voor Exchange-login via de browser
 $script:ExoMsalAuthority = $null
 $script:ExoAuth         = $null   # account + verloopmoment van het Exchange-token
 
-$script:UserColumns   = @('Naam', 'UPN', 'Afdeling', 'Functie', 'Bedrijf', 'Status', 'Type', 'Id', 'Mailbox', 'Doorsturen')
+# Cat = Gebruiker / Groep / Contact (logica), Soort = weergave (bijv. 'Microsoft 365-groep')
+$script:UserColumns   = @('Naam', 'UPN', 'Afdeling', 'Functie', 'Bedrijf', 'Status', 'Type', 'Id', 'Mailbox', 'Doorsturen', 'Adressen', 'Domeinen', 'Domein', 'Cat', 'Soort')
+$script:UserDomainSel = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)  # domeinfilter gebruikerslijst
+$script:UserDomainUpnOnly = $false  # domeinfilter alleen op UPN-domein i.p.v. alle adressen
+$script:DomainMenu    = $null
 $script:UserSearchAll = $false  # lijst bevat alle gebruikers (zoekveld leeg)
 $script:MbxSummary    = $null   # tellingen per mailboxtype, gevuld na Exchange-verbinding
 $script:MbxTypeLabels = @{
@@ -695,7 +719,7 @@ function Test-QueueOpen {
 
 function Add-QueueItem {
     # Zet 1 wijziging in de wachtrij. Kind: GraphPatch, GraphManager,
-    # MbxRight, FolderPerm, Forward, MailContact, NewGroup, GroupMember. Identieke openstaande items worden niet dubbel
+    # MbxRight, FolderPerm, Forward, MailContact, NewGroup, GroupMember, EntraGroup. Identieke openstaande items worden niet dubbel
     # toegevoegd. Geeft $true terug als het item is toegevoegd.
     param([string]$Kind, [string]$Target, [string]$Soort, [string]$Text, [hashtable]$Data)
     $sig = "$Kind|" + ((@($Data.Keys) | Sort-Object | ForEach-Object { "$_=" + ($Data[$_] | ConvertTo-Json -Compress -Depth 6) }) -join '|')
@@ -1132,12 +1156,17 @@ function Invoke-Queue {
     if ($todo.Count -eq 0) { Show-Msg "De wachtrij is leeg." "Wachtrij" | Out-Null; return }
     $exo = @($todo | Where-Object { $_.Kind -in 'MbxRight', 'FolderPerm', 'Forward', 'MailContact', 'NewGroup', 'GroupMember', 'GroupSettings', 'GroupSubscriber' })
     $gr  = @($todo | Where-Object { $_.Kind -in 'GraphPatch', 'GraphManager' })
+    $eg  = @($todo | Where-Object { $_.Kind -eq 'EntraGroup' })
     if ($exo.Count -and -not $script:ExoConnected) { Show-Msg "De wachtrij bevat $($exo.Count) Exchange-wijziging(en). Verbind eerst met Exchange Online." "Niet verbonden" "OK" "Warning" | Out-Null; return }
-    if ($gr.Count -and -not $script:GraphConnected) { Show-Msg "Verbind eerst met Microsoft Graph." "Niet verbonden" "OK" "Warning" | Out-Null; return }
-    $r = Show-Msg "Wachtrij uitvoeren?`n`n$($gr.Count) Entra-wijziging(en)`n$($exo.Count) Exchange-wijziging(en)" "Alles uitvoeren" "YesNo" "Question"
+    if (($gr.Count -or $eg.Count) -and -not $script:GraphConnected) { Show-Msg "Verbind eerst met Microsoft Graph." "Niet verbonden" "OK" "Warning" | Out-Null; return }
+    $egType = @($eg | Where-Object { $_.Data.Mode -in 'ToDynamic', 'ToStatic' }).Count
+    $egText = ''
+    if ($eg.Count - $egType) { $egText += "`n$($eg.Count - $egType) Entra-groep(en) aanmaken/vullen" }
+    if ($egType) { $egText += "`n$egType membership type-wijziging(en) (Assigned/Dynamic)" }
+    $r = Show-Msg "Wachtrij uitvoeren?`n`n$($gr.Count) Entra-wijziging(en)`n$($exo.Count) Exchange-wijziging(en)$egText" "Alles uitvoeren" "YesNo" "Question"
     if ($r -ne 'Yes') { return }
 
-    Write-Log "=== Wachtrij uitvoeren: $($gr.Count) Entra, $($exo.Count) Exchange ===" "info"
+    Write-Log "=== Wachtrij uitvoeren: $($gr.Count) Entra, $($exo.Count) Exchange, $($eg.Count) Entra-groep(en) ===" "info"
     $ok = 0; $fail = 0
     Start-LongOp "Wachtrij uitvoeren..."
     try {
@@ -1224,6 +1253,22 @@ function Invoke-Queue {
                 }
             }
         }
+
+        # 3. Entra-groepen (aanmaken en/of leden uit CSV toevoegen)
+        $i = 0
+        foreach ($it in $eg) {
+            $i++
+            if ($script:StopRequested) { Write-Log "Gestopt door gebruiker" "warning"; break }
+            Set-Status "Entra-groep $i / $($eg.Count): $($it.Text)"
+            Set-QueueStatus $it 'Bezig...'
+            try {
+                $res = Invoke-EntraGroupItem $it
+                Set-QueueStatus $it "Gereed ($res)"
+                Write-Log "$($it.Target): $res" "success"
+                $ok++
+            }
+            catch { Set-QueueStatus $it "Mislukt: $_"; $fail++ }
+        }
     }
     catch {
         Show-Msg "Uitvoeren afgebroken:`n$_" "Fout" "OK" "Error" | Out-Null
@@ -1259,19 +1304,155 @@ function Invoke-Queue {
 
 function Search-GraphUsers {
     param([string]$Text, [switch]$All)
-    $sel = 'id,displayName,userPrincipalName,mail,accountEnabled,userType,department,jobTitle,companyName'
+    # Meerdere zoektermen scheiden met ; of , (resultaten worden samengevoegd).
+    # Een term met @ ervoor (@contoso.nl) zoekt op domein: UPN of een van de
+    # mailadressen/aliassen eindigt op dat domein. Een term die op een domein
+    # lijkt (contoso.nl) zoekt op naam/UPN/mail EN op domein.
+    $sel = 'id,displayName,userPrincipalName,mail,proxyAddresses,accountEnabled,userType,department,jobTitle,companyName'
     $top = if ($All) { 999 } else { 100 }
     $h = @{ ConsistencyLevel = 'eventual' }
-    if ([string]::IsNullOrWhiteSpace($Text)) {
-        $uri = "$($script:GraphRoot)/users?`$select=$sel&`$top=$top&`$orderby=displayName&`$count=true"
+    $base = "$($script:GraphRoot)/users?`$select=$sel&`$top=$top&`$count=true"
+    $terms = @(([string]$Text) -split '[;,]' | ForEach-Object { $_.Trim().Replace('"', '') } | Where-Object { $_ })
+    $uris = New-Object System.Collections.Generic.List[string]
+    if (-not $terms.Count) { $uris.Add("$base&`$orderby=displayName") }
+    foreach ($t in $terms) {
+        $dom = $null
+        if ($t -match '^@(.+)$') { $dom = $Matches[1] }
+        else {
+            $q = [uri]::EscapeDataString("`"displayName:$t`" OR `"userPrincipalName:$t`" OR `"mail:$t`"")
+            $uris.Add("$base&`$search=$q&`$orderby=displayName")
+            if ($t -match '^[\w-]+(\.[\w-]+)+$') { $dom = $t }
+        }
+        if ($dom) {
+            $d = $dom.Replace("'", "''")
+            $uris.Add("$base&`$filter=" + [uri]::EscapeDataString("endsWith(userPrincipalName,'@$d')"))
+            $uris.Add("$base&`$filter=" + [uri]::EscapeDataString("proxyAddresses/any(p:endsWith(p,'@$d'))"))
+        }
     }
-    else {
-        $t = $Text.Trim().Replace('"', '')
-        $q = [uri]::EscapeDataString("`"displayName:$t`" OR `"userPrincipalName:$t`" OR `"mail:$t`"")
-        $uri = "$($script:GraphRoot)/users?`$search=$q&`$select=$sel&`$top=$top&`$orderby=displayName&`$count=true"
+    $byId = [ordered]@{}
+    $errs = @()
+    foreach ($uri in $uris) {
+        try {
+            $res = if ($All) { Get-GraphPaged -Uri $uri -Headers $h } else { @((Invoke-Graph $uri -Headers $h).value) }
+            foreach ($u in @($res)) { if ($u -and -not $byId.Contains([string]$u['id'])) { $byId[[string]$u['id']] = $u } }
+        }
+        catch { $errs += $_; Write-Log "Zoeken: deelvraag mislukt: $($_.Exception.Message)" "warning" }
+        if ($script:StopRequested) { break }
     }
-    if ($All) { return (Get-GraphPaged -Uri $uri -Headers $h) }
-    return @((Invoke-Graph $uri -Headers $h).value)
+    if (-not $byId.Count -and $errs.Count) { throw $errs[0] }
+    $list = @($byId.Values)
+    if ($uris.Count -gt 1) { $list = @($list | Sort-Object { [string]$_['displayName'] }) }
+    if ($All) { return ,$list }
+    return $list
+}
+
+function Get-UserAddrInfo {
+    # Alle adressen (UPN, mail, smtp-aliassen) en domeinen van een account,
+    # voor het tekstfilter en het domeinfilter van de gebruikerslijst.
+    param([string]$Upn, [string]$Mail, $Proxies)
+    $addrs = New-Object System.Collections.Generic.List[string]
+    foreach ($a in @($Upn, $Mail)) { if ($a) { $addrs.Add($a.ToLower()) } }
+    foreach ($p in @($Proxies)) { if ([string]$p -match '^smtp:(.+)$') { $addrs.Add($Matches[1].ToLower()) } }
+    $addrs = @($addrs | Select-Object -Unique)
+    $doms = @($addrs | ForEach-Object { if ($_ -match '@([^@]+)$') { $Matches[1] } } | Select-Object -Unique)
+    return @{
+        Adressen = $addrs -join ' '
+        Domeinen = if ($doms.Count) { '|' + ($doms -join '|') + '|' } else { '' }
+        Domein   = if ($Upn -match '@([^@]+)$') { $Matches[1].ToLower() } else { '' }
+    }
+}
+
+function Search-GraphGroups {
+    # Zelfde zoekregels als Search-GraphUsers: leeg = alle groepen, termen
+    # gescheiden door ; of , en @domein = groepen met een mailadres op dat domein.
+    param([string]$Text)
+    $sel = 'id,displayName,description,mail,proxyAddresses,groupTypes,securityEnabled,mailEnabled,onPremisesSyncEnabled,membershipRule'
+    $h = @{ ConsistencyLevel = 'eventual' }
+    $base = "$($script:GraphRoot)/groups?`$select=$sel&`$top=999&`$count=true"
+    $terms = @(([string]$Text) -split '[;,]' | ForEach-Object { $_.Trim().Replace('"', '') } | Where-Object { $_ })
+    $uris = New-Object System.Collections.Generic.List[string]
+    if (-not $terms.Count) { $uris.Add($base) }
+    foreach ($t in $terms) {
+        $dom = $null
+        if ($t -match '^@(.+)$') { $dom = $Matches[1] }
+        else {
+            $q = [uri]::EscapeDataString("`"displayName:$t`" OR `"mail:$t`" OR `"mailNickname:$t`"")
+            $uris.Add("$base&`$search=$q")
+            if ($t -match '^[\w-]+(\.[\w-]+)+$') { $dom = $t }
+        }
+        if ($dom) {
+            $d = $dom.Replace("'", "''")
+            $uris.Add("$base&`$filter=" + [uri]::EscapeDataString("endsWith(mail,'@$d')"))
+            $uris.Add("$base&`$filter=" + [uri]::EscapeDataString("proxyAddresses/any(p:endsWith(p,'@$d'))"))
+        }
+    }
+    $byId = [ordered]@{}
+    $errs = @()
+    foreach ($uri in $uris) {
+        try { foreach ($g in (Get-GraphPaged -Uri $uri -Headers $h)) { if ($g -and -not $byId.Contains([string]$g['id'])) { $byId[[string]$g['id']] = $g } } }
+        catch { $errs += $_; Write-Log "Groepen zoeken: deelvraag mislukt: $($_.Exception.Message)" "warning" }
+        if ($script:StopRequested) { break }
+    }
+    if (-not $byId.Count -and $errs.Count) { throw $errs[0] }
+    return @($byId.Values | Sort-Object { [string]$_['displayName'] })
+}
+
+function Get-GroupMembershipType {
+    param($Group)
+    if (@($Group.groupTypes) -notcontains 'DynamicMembership') { return 'Assigned' }
+    if ([string]$Group.membershipRule -match '(?i)\bdevice\.' -and [string]$Group.membershipRule -notmatch '(?i)\buser\.') { return 'Dynamic Device' }
+    return 'Dynamic User'
+}
+
+function ConvertTo-GroupListRow {
+    # Graph-groep als rij voor de linkerlijst
+    param($Group)
+    $base = Get-EntraGroupKind @{ groupTypes = @(@($Group.groupTypes) | Where-Object { $_ -ne 'DynamicMembership' }); mailEnabled = $Group.mailEnabled; securityEnabled = $Group.securityEnabled }
+    $ai = Get-UserAddrInfo '' ([string]$Group.mail) $Group.proxyAddresses
+    return @{
+        Naam = [string]$Group.displayName; UPN = [string]$Group.mail; Afdeling = [string]$Group.description; Functie = ''; Bedrijf = ''
+        Status = Get-GroupMembershipType $Group; Type = 'Group'; Id = [string]$Group.id
+        Mailbox = ''; Doorsturen = ''; Adressen = $ai.Adressen; Domeinen = $ai.Domeinen; Domein = ''
+        Cat = 'Groep'; Soort = $(if ($Group.onPremisesSyncEnabled) { "$base (AD)" } else { $base })
+    }
+}
+
+function Add-ContactListRows {
+    # Contactpersonen en mailgebruikers (Exchange) aan de linkerlijst toevoegen,
+    # gefilterd op dezelfde zoektekst. Alleen met Exchange-verbinding.
+    if (-not $script:UserTable -or -not $script:ExoConnected) { return }
+    foreach ($r in @($script:UserTable.Select("Cat = 'Contact'"))) { $script:UserTable.Rows.Remove($r) }
+    try {
+        Set-Status "Contactpersonen ophalen..."
+        $terms = @(([string]$script:TxtSearch.Text) -split '[;,]' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
+        $have = @{}
+        foreach ($r in $script:UserTable.Rows) { if ($r['Id']) { $have[[string]$r['Id']] = $true } }
+        $n = 0
+        foreach ($x in (Get-RecipientCache)) {
+            if ($x.RType -notin 'MailContact', 'MailUser') { continue }
+            if ($x.Id -and $have.ContainsKey([string]$x.Id)) { continue }
+            if ($terms.Count) {
+                $hit = $false
+                foreach ($t in $terms) {
+                    if ($t.StartsWith('@')) { if ($x.Zoek -like "*$t*") { $hit = $true; break } }
+                    elseif ($x.Zoek.Contains($t)) { $hit = $true; break }
+                }
+                if (-not $hit) { continue }
+            }
+            $dr = $script:UserTable.NewRow()
+            foreach ($col in $script:UserColumns) { $dr[$col] = '' }
+            $ai = Get-UserAddrInfo '' ([string]$x.Adres) @(@($x.Aliassen -split '; ') | Where-Object { $_ } | ForEach-Object { "smtp:$_" })
+            $dr['Naam'] = $x.Naam; $dr['UPN'] = $x.Adres; $dr['Id'] = [string]$x.Id; $dr['Type'] = 'Contact'
+            $dr['Status'] = ''; $dr['Cat'] = 'Contact'; $dr['Soort'] = $x.Type
+            $dr['Adressen'] = $ai.Adressen; $dr['Domeinen'] = $ai.Domeinen
+            [void]$script:UserTable.Rows.Add($dr)
+            $n++
+        }
+        if ($n) { Write-Log "Linkerlijst: $n contactpersoon/mailgebruiker(s) toegevoegd" "info" }
+        Update-UserFilter
+        Set-Status "Lijst geladen" "success"
+    }
+    catch { Write-Log "Contactpersonen ophalen mislukt: $_" "warning" }
 }
 
 $script:GraphUserSearch = {
@@ -1458,7 +1639,11 @@ function Invoke-UserSearch {
     try {
         $users = Search-GraphUsers $script:TxtSearch.Text -All
         $rows = foreach ($u in $users) {
+            $ai = Get-UserAddrInfo $u.userPrincipalName $u.mail $u.proxyAddresses
             @{
+                Adressen = $ai.Adressen
+                Domeinen = $ai.Domeinen
+                Domein   = $ai.Domein
                 Naam     = $u.displayName
                 UPN      = $u.userPrincipalName
                 Afdeling = $u.department
@@ -1467,8 +1652,18 @@ function Invoke-UserSearch {
                 Status   = if ($u.accountEnabled) { 'Actief' } else { 'Uitgeschakeld' }
                 Type     = $u.userType
                 Id       = $u.id
+                Cat      = 'Gebruiker'
+                Soort    = if ($u.userType -eq 'Guest') { 'Gast' } else { 'Gebruiker' }
             }
         }
+        # Groepen (Entra: M365, security, distributielijsten, dynamic)
+        $groups = @()
+        try {
+            Set-Status "Groepen zoeken..."
+            $groups = @(Search-GraphGroups $script:TxtSearch.Text)
+            $rows = @($rows) + @(foreach ($g in $groups) { ConvertTo-GroupListRow $g })
+        }
+        catch { Write-Log "Groepen zoeken mislukt: $_" "warning" }
         $script:UserSearchAll = [string]::IsNullOrWhiteSpace($script:TxtSearch.Text)
         $script:MbxSummary = $null
         $script:SuppressSel = $true
@@ -1477,8 +1672,9 @@ function Invoke-UserSearch {
         $script:CurrentUser = $null; $script:CurrentUserId = $null
         Update-UserFilter
         Set-ViewMode 'None'
-        Set-Status "$(@($users).Count) gebruiker(s) geladen" "success"
+        Set-Status "$(@($users).Count) gebruiker(s) en $($groups.Count) groep(en) geladen" "success"
         Update-UserExoColumns
+        Add-ContactListRows
     }
     catch {
         Set-Status "Laden mislukt" "error"
@@ -1490,14 +1686,20 @@ function Invoke-UserSearch {
 function Update-UserFilter {
     if (-not $script:UserTable) { return }
     $parts = @()
-    $t = $script:TxtFilter.Text.Trim()
-    if ($t) {
-        $l = ConvertTo-LikeLiteral $t
-        $parts += "(Naam LIKE '*$l*' OR UPN LIKE '*$l*' OR Afdeling LIKE '*$l*' OR Functie LIKE '*$l*' OR Bedrijf LIKE '*$l*' OR Doorsturen LIKE '*$l*' OR Mailbox LIKE '*$l*')"
+    $t = Get-UserTextFilter $script:TxtFilter.Text
+    if ($t) { $parts += $t }
+    if ($script:UserDomainSel.Count) {
+        $or = foreach ($d in $script:UserDomainSel) {
+            if ($script:UserDomainUpnOnly) { "Domein = '$($d.Replace("'", "''"))'" }
+            else { "Domeinen LIKE '*|$(ConvertTo-LikeLiteral $d)|*'" }
+        }
+        $parts += '(' + (@($or) -join ' OR ') + ')'
     }
+    $cat = [string]$script:CmbKind.SelectedItem.Tag
+    if ($cat) { $parts += "Cat = '$cat'" }
     if ($script:ChkHideGuests.IsChecked)  { $parts += "Type <> 'Guest'" }
     # Gedeelde/resource-mailboxen hebben bewust een uitgeschakeld account: die blijven zichtbaar
-    if ($script:ChkOnlyEnabled.IsChecked) { $parts += "(Status = 'Actief' OR Mailbox IN ('Gedeeld', 'Ruimte', 'Apparatuur'))" }
+    if ($script:ChkOnlyEnabled.IsChecked) { $parts += "(Cat <> 'Gebruiker' OR Status = 'Actief' OR Mailbox IN ('Gedeeld', 'Ruimte', 'Apparatuur'))" }
     if ($script:ChkOnlyFwd.IsChecked)     { $parts += "Doorsturen <> ''" }
     switch ([string]$script:CmbMbxType.SelectedItem.Tag) {
         'User'     { $parts += "Mailbox = 'Gebruiker'" }
@@ -1509,10 +1711,123 @@ function Update-UserFilter {
     Update-UserCount
 }
 
+function Get-UserTextFilter {
+    # Tekstfilter gebruikerslijst:
+    #   ; of ,     = of (jan; piet  -> jan OF piet)
+    #   spatie     = en (jan sales  -> beide woorden komen voor)
+    #   -woord     = uitsluiten (geldt altijd, bijv. -extern)
+    #   @domein.nl = zoekt ook in alle mailadressen en aliassen
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $cols = 'Naam', 'UPN', 'Adressen', 'Afdeling', 'Functie', 'Bedrijf', 'Doorsturen', 'Mailbox', 'Soort', 'Status'
+    $groups = @(); $excl = @()
+    foreach ($g in ($Text -split '[;,]')) {
+        $and = @()
+        foreach ($w in ($g.Trim() -split '\s+')) {
+            if (-not $w -or $w -eq '-') { continue }
+            $neg = $w.StartsWith('-')
+            if ($neg) { $w = $w.Substring(1) }
+            $l = ConvertTo-LikeLiteral $w
+            $m = '(' + (($cols | ForEach-Object { "ISNULL($_, '') LIKE '*$l*'" }) -join ' OR ') + ')'
+            if ($neg) { $excl += "NOT $m" } else { $and += $m }
+        }
+        if ($and.Count) { $groups += '(' + ($and -join ' AND ') + ')' }
+    }
+    $parts = @()
+    if ($groups.Count) { $parts += '(' + ($groups -join ' OR ') + ')' }
+    $parts += $excl
+    return ($parts -join ' AND ')
+}
+
+function Update-UserDomainButton {
+    $n = $script:UserDomainSel.Count
+    $arrow = [char]0x25BE
+    $script:BtnDomains.Content = switch ($n) {
+        0       { "Domein: alle $arrow" }
+        1       { "Domein: $(@($script:UserDomainSel)[0]) $arrow" }
+        default { "Domeinen: $n $arrow" }
+    }
+    $script:BtnDomains.ToolTip = if ($n) { "Gefilterd op: $(@($script:UserDomainSel) -join ', ')" } else { "Filter op 1 of meer domeinen (UPN, mailadres of alias)" }
+}
+
+function Build-UserDomainMenu {
+    # Domeinen uit de geladen lijst, met aantal accounts; meerdere aanvinkbaar.
+    $menu = $script:DomainMenu
+    $menu.Items.Clear()
+    $count = @{}
+    if ($script:UserTable) {
+        foreach ($row in $script:UserTable.Rows) {
+            $v = if ($script:UserDomainUpnOnly) { [string]$row['Domein'] } else { [string]$row['Domeinen'] }
+            foreach ($d in ($v -split '\|')) { if ($d) { $count[$d]++ } }
+        }
+    }
+    foreach ($d in $script:UserDomainSel) { if (-not $count.ContainsKey($d)) { $count[$d] = 0 } }
+
+    $miClear = New-Object System.Windows.Controls.MenuItem
+    $miClear.Header = "Alle domeinen (domeinfilter wissen)"
+    $miClear.IsEnabled = $script:UserDomainSel.Count -gt 0
+    $miClear.Add_Click({
+        $script:UserDomainSel.Clear()
+        Update-UserDomainButton; Update-UserFilter
+    })
+    [void]$menu.Items.Add($miClear)
+
+    $miUpn = New-Object System.Windows.Controls.MenuItem
+    $miUpn.Header = "Alleen op UPN-domein (niet op mailadres/alias)"
+    $miUpn.IsCheckable = $true
+    $miUpn.StaysOpenOnClick = $true
+    $miUpn.IsChecked = $script:UserDomainUpnOnly
+    $miUpn.Add_Click({
+        param($s, $e)
+        $script:UserDomainUpnOnly = [bool]$s.IsChecked
+        Update-UserFilter
+        # Na afloop van deze klik opnieuw opbouwen (aantallen per UPN- of alle domeinen)
+        [void]$script:Window.Dispatcher.BeginInvoke([action]{ Build-UserDomainMenu })
+    })
+    [void]$menu.Items.Add($miUpn)
+    [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
+
+    if (-not $count.Count) {
+        $mi = New-Object System.Windows.Controls.MenuItem
+        $mi.Header = "(laad eerst gebruikers)"
+        $mi.IsEnabled = $false
+        [void]$menu.Items.Add($mi)
+        return
+    }
+    foreach ($d in @($count.Keys | Sort-Object @{ Expression = { $count[$_] }; Descending = $true }, @{ Expression = { $_ } })) {
+        $mi = New-Object System.Windows.Controls.MenuItem
+        $mi.Header = "$d   ($($count[$d]))"
+        $mi.Tag = $d
+        $mi.IsCheckable = $true
+        $mi.StaysOpenOnClick = $true
+        $mi.IsChecked = $script:UserDomainSel.Contains($d)
+        $mi.Add_Click({
+            param($s, $e)
+            if ($s.IsChecked) { [void]$script:UserDomainSel.Add([string]$s.Tag) } else { [void]$script:UserDomainSel.Remove([string]$s.Tag) }
+            $script:DomainMenu.Items[0].IsEnabled = $script:UserDomainSel.Count -gt 0
+            Update-UserDomainButton; Update-UserFilter
+        })
+        [void]$menu.Items.Add($mi)
+    }
+}
+
+function Show-UserDomainMenu {
+    if (-not $script:DomainMenu) {
+        $script:DomainMenu = New-Object System.Windows.Controls.ContextMenu
+        $script:DomainMenu.PlacementTarget = $script:BtnDomains
+        $script:DomainMenu.Placement = [System.Windows.Controls.Primitives.PlacementMode]::Bottom
+        $script:DomainMenu.MaxHeight = 500
+    }
+    Build-UserDomainMenu
+    $script:DomainMenu.IsOpen = $true
+}
+
 function Update-UserCount {
     if (-not $script:UserTable) { $script:LblUserCount.Text = ""; return }
     $sel = $script:UserGrid.SelectedItems.Count
-    $txt = "$($script:UserTable.DefaultView.Count) van $($script:UserTable.Rows.Count) gebruikers zichtbaar   |   $sel geselecteerd"
+    $n = @{}
+    foreach ($r in $script:UserTable.Rows) { $n[[string]$r['Cat']]++ }
+    $txt = "$($script:UserTable.DefaultView.Count) van $($script:UserTable.Rows.Count) zichtbaar ($([int]$n['Gebruiker']) gebruikers, $([int]$n['Groep']) groepen, $([int]$n['Contact']) contacten)   |   $sel geselecteerd"
     if ($script:MbxSummary) { $txt += "`n$($script:MbxSummary)" }
     $script:LblUserCount.Text = $txt
 }
@@ -1543,15 +1858,122 @@ function Select-UserRow {
 }
 
 function Set-ViewMode {
-    param([ValidateSet('None', 'Single', 'Bulk')][string]$Mode)
-    $script:DetailTabs.Visibility = if ($Mode -eq 'Bulk') { 'Collapsed' } else { 'Visible' }
-    $script:BulkTabs.Visibility   = if ($Mode -eq 'Bulk') { 'Visible' } else { 'Collapsed' }
+    param([ValidateSet('None', 'Single', 'Bulk', 'Object')][string]$Mode)
+    $script:DetailTabs.Visibility  = if ($Mode -in 'None', 'Single') { 'Visible' } else { 'Collapsed' }
+    $script:BulkTabs.Visibility    = if ($Mode -eq 'Bulk') { 'Visible' } else { 'Collapsed' }
+    $script:ObjectPanel.Visibility = if ($Mode -eq 'Object') { 'Visible' } else { 'Collapsed' }
     if ($Mode -ne 'Single') { $script:SyncWarn.Visibility = 'Collapsed'; $script:LblUserQueue.Text = "" }
     if ($Mode -eq 'None') {
         $script:DetailTabs.IsEnabled = $false
-        $script:LblUser.Text = "Selecteer links een of meer gebruikers"
-        $script:LblUserSub.Text = "Tip: Ctrl/Shift-klik of 'Alles selecteren' voor bulk-aanpassingen"
+        $script:LblUser.Text = "Selecteer links een gebruiker, groep of contactpersoon"
+        $script:LblUserSub.Text = "Tip: Ctrl/Shift-klik of 'Alles selecteren' voor bulk-aanpassingen (alleen gebruikers)"
     }
+}
+
+function Open-DirectoryObject {
+    # Rechterpaneel voor een groep of contactpersoon uit de linkerlijst
+    param($Row)   # DataRow of eerder bewaarde momentopname (hashtable)
+    $script:CurrentUser = $null; $script:CurrentUserId = $null
+    $snap = @{}
+    foreach ($k in 'Naam', 'Cat', 'Id', 'Soort', 'UPN', 'Status') { $snap[$k] = [string]$Row[$k] }
+    $Row = $snap
+    $cat = $Row['Cat']
+    $id = $Row['Id']
+    $script:ObjState = @{ Cat = $cat; Id = $id; Row = $Row; Group = $null; Members = @() }
+    Set-ViewMode 'Object'
+    $script:LblUser.Text = [string]$Row['Naam']
+    $script:LblUserSub.Text = "$($Row['Soort'])$(if ($Row['UPN']) { "   |   $($Row['UPN'])" })$(if ($Row['Status']) { "   |   Membership type: $($Row['Status'])" })"
+    $script:ObjMemberGrid.ItemsSource = $null
+    $script:LblObjMembers.Text = ''
+    $script:BtnObjEntra.IsEnabled = [bool]($id -and $cat -eq 'Groep')
+    $script:BtnObjType.IsEnabled = $false
+    $script:BtnObjExo.IsEnabled = $false
+    $script:BtnObjCopyMembers.IsEnabled = $false
+    $sb = New-Object System.Text.StringBuilder
+
+    if ($cat -eq 'Contact') {
+        $x = $null
+        try { $x = @(Get-RecipientCache | Where-Object { ($id -and $_.Id -eq $id) -or $_.Adres -eq [string]$Row['UPN'] }) | Select-Object -First 1 } catch { }
+        [void]$sb.AppendLine("Naam:        $($Row['Naam'])")
+        [void]$sb.AppendLine("Soort:       $($Row['Soort'])")
+        [void]$sb.AppendLine("Mailadres:   $($Row['UPN'])")
+        if ($x -and $x.Aliassen) { [void]$sb.AppendLine("Aliassen:    $($x.Aliassen)") }
+        if ($id) { [void]$sb.AppendLine("Object-id:   $id") }
+        $script:TxtObjInfo.Text = $sb.ToString()
+        $script:BtnObjExo.IsEnabled = $script:ExoConnected
+        $script:BtnObjExo.Content = 'Openen in Alle ontvangers...'
+        $script:LblObjMembers.Text = 'Contactpersonen hebben geen leden.'
+        return
+    }
+
+    Enter-Busy "Groep laden..."
+    try {
+        $root = $script:GraphRoot
+        $sel = 'id,displayName,description,mail,mailNickname,groupTypes,securityEnabled,mailEnabled,onPremisesSyncEnabled,membershipRule,membershipRuleProcessingState,visibility,createdDateTime,proxyAddresses,isAssignableToRole'
+        $g = Invoke-Graph "$root/groups/$id`?`$select=$sel"
+        $owners = @(Get-GraphPaged "$root/groups/$id/owners?`$select=id,displayName,userPrincipalName,mail&`$top=999")
+        $members = @(Get-GraphPaged "$root/groups/$id/members?`$select=id,displayName,userPrincipalName,mail,accountEnabled&`$top=999")
+        $types = @($g.groupTypes)
+        $isUni = $types -contains 'Unified'
+        $base = Get-EntraGroupKind @{ groupTypes = @($types | Where-Object { $_ -ne 'DynamicMembership' }); mailEnabled = $g.mailEnabled; securityEnabled = $g.securityEnabled }
+        $mt = Get-GroupMembershipType $g
+        $aliases = @(@($g.proxyAddresses) | Where-Object { [string]$_ -cmatch '^smtp:' } | ForEach-Object { ([string]$_).Substring(5) })
+        [void]$sb.AppendLine("Naam:              $($g.displayName)")
+        [void]$sb.AppendLine("Soort:             $base$(if ($g.isAssignableToRole) { ' (role-assignable)' })")
+        [void]$sb.AppendLine("Membership type:   $mt")
+        [void]$sb.AppendLine("Bron:              $(if ($g.onPremisesSyncEnabled) { 'AD (gesynchroniseerd)' } else { 'Cloud' })")
+        if ($g.mail) { [void]$sb.AppendLine("Mailadres:         $($g.mail)") }
+        if ($aliases.Count) { [void]$sb.AppendLine("Aliassen:          $($aliases -join '; ')") }
+        if ($isUni -and $g.visibility) { [void]$sb.AppendLine("Privacy:           $($g.visibility)") }
+        if ($g.description) { [void]$sb.AppendLine("Omschrijving:      $($g.description)") }
+        [void]$sb.AppendLine("Aangemaakt:        $(if ($g.createdDateTime) { ([datetime]$g.createdDateTime).ToLocalTime().ToString('dd-MM-yyyy HH:mm') })")
+        [void]$sb.AppendLine("Object-id:         $($g.id)")
+        [void]$sb.AppendLine("Owners ($($owners.Count)):        $(if ($owners.Count) { (@($owners | ForEach-Object { if ($_.userPrincipalName) { "$($_.displayName) <$($_.userPrincipalName)>" } else { [string]$_.displayName } }) -join '; ') } else { '(geen)' })")
+        if ($mt -ne 'Assigned') {
+            [void]$sb.AppendLine("")
+            [void]$sb.AppendLine("Membership rule (processing: $($g.membershipRuleProcessingState)):")
+            [void]$sb.AppendLine("  $($g.membershipRule)")
+        }
+        $script:TxtObjInfo.Text = $sb.ToString()
+        $script:LblUserSub.Text = "$base$(if ($g.mail) { "   |   $($g.mail)" })   |   Membership type: $mt"
+
+        $rows = foreach ($m in $members) {
+            $t = ([string]$m['@odata.type']) -replace '#microsoft\.graph\.', ''
+            @{ Naam = [string]$m.displayName; UPN = $(if ($m.userPrincipalName) { [string]$m.userPrincipalName } else { [string]$m.mail })
+               Type = $(switch ($t) { 'user' { 'Gebruiker' } 'group' { 'Groep' } 'device' { 'Apparaat' } 'orgContact' { 'Contactpersoon' } 'servicePrincipal' { 'Service principal' } default { $t } })
+               Status = $(if ($null -eq $m.accountEnabled) { '' } elseif ($m.accountEnabled) { 'Actief' } else { 'Uitgeschakeld' }); Id = [string]$m.id }
+        }
+        $script:ObjState.Group = $g
+        $script:ObjState.Members = @($rows | Sort-Object { $_.Naam })
+        Set-GridRows $script:ObjMemberGrid @('Naam', 'UPN', 'Type', 'Status', 'Id') $script:ObjState.Members
+        $script:LblObjMembers.Text = "$($members.Count) lid/leden$(if ($mt -ne 'Assigned') { ' (volgen uit de membership rule)' })   |   dubbelklik op een lid om het te openen"
+        $script:BtnObjCopyMembers.IsEnabled = ($members.Count -gt 0)
+        # Assigned/Dynamic: alleen cloud security- en M365-groepen
+        $script:BtnObjType.IsEnabled = (-not $g.onPremisesSyncEnabled) -and ($isUni -or -not $g.mailEnabled)
+        $script:BtnObjType.Content = if ($mt -eq 'Assigned') { 'Omzetten naar Dynamic...' } else { 'Omzetten naar Assigned...' }
+        # Leden/instellingen via Exchange: alles met een mailadres
+        $script:BtnObjExo.Content = 'Leden beheren (Exchange)...'
+        $script:BtnObjExo.IsEnabled = [bool]($script:ExoConnected -and $g.mail)
+        $script:BtnObjExo.ToolTip = if (-not $g.mail) { 'Geen mailadres: leden van deze groep gaan via Entra (bijv. Entra-groep uit CSV...).' } elseif (-not $script:ExoConnected) { 'Verbind eerst met Exchange Online.' } else { 'Opent Alle ontvangers met deze groep geselecteerd: leden toevoegen/verwijderen en groepsinstellingen.' }
+        Write-Log "Groep geladen: $($g.displayName) ($($members.Count) leden)" "info"
+        Set-Status "Geladen: $($g.displayName)" "success"
+    }
+    catch {
+        $script:TxtObjInfo.Text = "Groep laden mislukt:`r`n$_"
+        Set-Status "Groep laden mislukt" "error"
+    }
+    finally { Exit-Busy }
+}
+
+function Open-ObjMember {
+    # Dubbelklik op een lid in de groepsweergave: openen in de linkerlijst
+    $item = $script:ObjMemberGrid.SelectedItem
+    if (-not $item) { return }
+    $id = [string]$item.Row['Id']
+    $hit = @($script:UserGrid.Items | Where-Object { [string]$_.Row['Id'] -eq $id }) | Select-Object -First 1
+    if (-not $hit) { Show-Msg "'$($item.Row['Naam'])' staat niet (zichtbaar) in de lijst links. Laad de lijst opnieuw of pas het filter aan." "Openen" "OK" "Warning" | Out-Null; return }
+    $script:UserGrid.SelectedItem = $hit
+    $script:UserGrid.ScrollIntoView($hit)
 }
 
 function Confirm-LeaveUser {
@@ -1572,17 +1994,32 @@ function On-UserSelectionChanged {
     $isSameSingle = ($items.Count -eq 1 -and [string]$items[0].Row['Id'] -eq $script:CurrentUserId)
     if (-not $isSameSingle -and -not (Confirm-LeaveUser)) { Select-UserRow $script:CurrentUserId; return }
 
+    if ($items.Count -eq 1 -and [string]$items[0].Row['Cat'] -in 'Groep', 'Contact') {
+        Open-DirectoryObject $items[0].Row
+        return
+    }
+
     if ($items.Count -gt 1) {
         $script:CurrentUser = $null
         $script:CurrentUserId = $null
-        $script:SelectedUsers = @($items | ForEach-Object {
+        # Bulk werkt alleen op gebruikers; groepen/contacten in de selectie overslaan
+        $userItems = @($items | Where-Object { [string]$_.Row['Cat'] -notin 'Groep', 'Contact' })
+        $skipped = $items.Count - $userItems.Count
+        $script:SelectedUsers = @($userItems | ForEach-Object {
             [pscustomobject]@{ Id = [string]$_.Row['Id']; Name = [string]$_.Row['Naam']; Upn = [string]$_.Row['UPN'] }
         })
-        Set-ViewMode 'Bulk'
         $n = $script:SelectedUsers.Count
+        if ($n -eq 0) {
+            Set-ViewMode 'None'
+            $script:LblUser.Text = "$($items.Count) groepen/contactpersonen geselecteerd"
+            $script:LblUserSub.Text = "Bulk-aanpassingen werken alleen voor gebruikers. Selecteer 1 groep om die te bekijken."
+            return
+        }
+        Set-ViewMode 'Bulk'
         $script:LblUser.Text = "$n gebruikers geselecteerd (bulk)"
         $names = @($script:SelectedUsers | Select-Object -First 6 | ForEach-Object { $_.Name })
-        $script:LblUserSub.Text = ($names -join ', ') + $(if ($n -gt 6) { " en nog $($n - 6)" } else { "" })
+        $script:LblUserSub.Text = ($names -join ', ') + $(if ($n -gt 6) { " en nog $($n - 6)" } else { "" }) +
+            $(if ($skipped) { "   ($skipped groep(en)/contact(en) in de selectie worden overgeslagen)" } else { "" })
         return
     }
 
@@ -2193,6 +2630,7 @@ function Update-UserExoColumns {
         foreach ($row in $script:UserTable.Rows) {
             $id = [string]$row['Id']
             $seen[$id] = $true
+            if ([string]$row['Cat'] -ne 'Gebruiker') { continue }   # groepen/contacten hebben geen mailbox-kolom
             if ($byId.ContainsKey($id)) {
                 $m = $byId[$id]
                 $row['Mailbox'] = Get-MailboxTypeLabel ([string]$m.RecipientTypeDetails)
@@ -2207,13 +2645,17 @@ function Update-UserExoColumns {
                 if ($seen.ContainsKey($id)) { continue }
                 $m = $byId[$id]
                 $dr = $script:UserTable.NewRow()
+                foreach ($col in $script:UserColumns) { $dr[$col] = '' }
                 $dr['Naam'] = [string]$m.DisplayName
                 $dr['UPN'] = [string]$m.UserPrincipalName
                 $dr['Status'] = 'Onbekend'
                 $dr['Type'] = 'Member'
+                $dr['Cat'] = 'Gebruiker'; $dr['Soort'] = 'Gebruiker'
                 $dr['Id'] = $id
                 $dr['Mailbox'] = Get-MailboxTypeLabel ([string]$m.RecipientTypeDetails)
                 $dr['Doorsturen'] = Format-ForwardShort (Get-ForwardInfo $m -Cache $cache)
+                $ai = Get-UserAddrInfo ([string]$m.UserPrincipalName) ([string]$m.PrimarySmtpAddress) @($m.EmailAddresses)
+                $dr['Adressen'] = $ai.Adressen; $dr['Domeinen'] = $ai.Domeinen; $dr['Domein'] = $ai.Domein
                 if ($dr['Doorsturen']) { $nFwd++ }
                 [void]$script:UserTable.Rows.Add($dr)
                 $added++
@@ -2221,7 +2663,7 @@ function Update-UserExoColumns {
             if ($added) { Write-Log "Mailboxen: $added mailbox(en) uit Exchange toegevoegd die Graph niet teruggaf" "warning" }
         }
         $n = @{}
-        foreach ($row in $script:UserTable.Rows) { $n[[string]$row['Mailbox']]++ }
+        foreach ($row in $script:UserTable.Rows) { if ([string]$row['Cat'] -eq 'Gebruiker') { $n[[string]$row['Mailbox']]++ } }
         $script:MbxSummary = "Mailboxen: $([int]$n['Gebruiker']) gebruiker, $([int]$n['Gedeeld']) gedeeld, $([int]$n['Ruimte'] + [int]$n['Apparatuur']) ruimte/apparatuur, $([int]$n['Geen']) zonder mailbox   |   $nFwd met doorsturen"
         Update-UserFilter
         Write-Log "Mailboxen: $($all.Count) in Exchange, $([int]$n['Gedeeld']) gedeeld, $nFwd met doorsturen" "info"
@@ -3119,6 +3561,8 @@ function Show-RecipientOverview {
     # contactpersonen en mailgebruikers, met groepsleden beheren en
     # contactpersonen aanmaken (via de wachtrij). Handlers vuren tijdens
     # ShowDialog(), dus lokale variabelen zijn bereikbaar.
+    # -Select: mailadres dat na het laden geselecteerd wordt (groep: leden direct tonen).
+    param([string]$Select)
     if (-not (Test-ExoReady)) { return }
     $w = ConvertFrom-Xaml ($script:RcptOverviewXaml.Replace('{{STYLES}}', $script:StylesXaml))
     $w.Owner = $script:Window
@@ -3469,7 +3913,18 @@ function Show-RecipientOverview {
     $c.RO_BtnExportMembers.Add_Click({
         if ($state.Members) { & $export $state.Members @('Naam', 'Adres', 'Type', 'Wachtrij') "Leden-$($state.Group.Address -replace '[^\w\.-]', '_')" }
     })
-    $w.Add_ContentRendered({ & $load })
+    $w.Add_ContentRendered({
+        & $load
+        if ($Select -and $state.Table) {
+            $c.RO_TxtFilter.Text = $Select
+            $hit = @($c.RO_Grid.Items | Where-Object { ([string]$_.Row['Adres']) -ieq $Select }) | Select-Object -First 1
+            if ($hit) {
+                $c.RO_Grid.SelectedItem = $hit
+                $c.RO_Grid.ScrollIntoView($hit)
+                if ($hit.Row['Categorie'] -eq 'Groep') { & $loadMembers }
+            }
+        }
+    })
     [void]$w.ShowDialog()
 
     # Invoke-Queue vraagt zelf om bevestiging (Nee = later via 'Alles uitvoeren')
@@ -3977,7 +4432,7 @@ function Show-DynGroupOverview {
     $w.Owner = $script:Window
     $c = @{}
     foreach ($n in 'DG_TxtSearch', 'DG_CmbField', 'DG_ChkDevices', 'DG_ChkPaused', 'DG_BtnLoad', 'DG_LblStatus', 'DG_Grid', 'DG_TxtRule',
-                   'DG_BtnMembers', 'DG_LblMembers', 'DG_MemberGrid', 'DG_BtnOpen', 'DG_BtnCopy', 'DG_BtnExport', 'DG_BtnCopyMembers') { $c[$n] = $w.FindName($n) }
+                   'DG_BtnMembers', 'DG_LblMembers', 'DG_MemberGrid', 'DG_BtnOpen', 'DG_BtnToStatic', 'DG_BtnCopy', 'DG_BtnExport', 'DG_BtnCopyMembers') { $c[$n] = $w.FindName($n) }
     $state = @{ Table = $null; All = @(); Members = @() }
     $cols = @('Groep', 'Soort', 'Doel', 'Verwerking', 'Treffer', 'Regel', 'Mail', 'Id')
     $anyField = '(alle velden + groepsnaam)'
@@ -4109,6 +4564,14 @@ function Show-DynGroupOverview {
         $row = & $selRow
         if (-not $row) { Show-Msg "Selecteer eerst een groep." "Openen in Entra" | Out-Null; return }
         Start-Process "https://entra.microsoft.com/$((Get-MgContext).TenantId)/#view/Microsoft_AAD_IAM/GroupDetailsMenuBlade/~/Overview/groupId/$($row['Id'])"
+    })
+    $c.DG_BtnToStatic.Add_Click({
+        $row = & $selRow
+        if (-not $row) { Show-Msg "Selecteer eerst een groep." "Omzetten naar Assigned" | Out-Null; return }
+        if (Show-GroupTypeDialog -GroupId ([string]$row['Id']) -Owner $w) {
+            Invoke-Queue
+            & $load $true
+        }
     })
     $c.DG_BtnCopy.Add_Click({
         if (-not $state.Table) { return }
@@ -4322,17 +4785,24 @@ function Export-UsersCsv {
     return @($out).Count
 }
 
-function Read-CsvFile {
-    # Leest een CSV uit Excel: UTF-8 (met/zonder BOM) of ANSI, ; of , als scheidingsteken
+function Read-TextFileAuto {
+    # Tekstbestand uit Excel/Kladblok: UTF-8 (met/zonder BOM), UTF-16 of ANSI
     param([string]$Path)
     $bytes = [IO.File]::ReadAllBytes($Path)
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
-        $text = [Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+        return [Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
     }
-    else {
-        try { $text = ([Text.UTF8Encoding]::new($false, $true)).GetString($bytes) }
-        catch { $text = [Text.Encoding]::Default.GetString($bytes) }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        return [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
     }
+    try { return ([Text.UTF8Encoding]::new($false, $true)).GetString($bytes) }
+    catch { return [Text.Encoding]::Default.GetString($bytes) }
+}
+
+function Read-CsvFile {
+    # Leest een CSV uit Excel: UTF-8 (met/zonder BOM) of ANSI, ; of , als scheidingsteken
+    param([string]$Path)
+    $text = Read-TextFileAuto $Path
     $lines = @($text -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
     if ($lines.Count -lt 2) { throw "CSV bevat geen gegevensregels." }
     $delim = if ($lines[0].Split(';').Count -ge $lines[0].Split(',').Count) { ';' } else { ',' }
@@ -4483,7 +4953,7 @@ function Show-CsvDialog {
     $c = @{}
     foreach ($n in 'CV_BtnExportSel', 'CV_BtnExportAll', 'CV_BtnTemplate', 'CV_BtnLoad', 'CV_LblFile', 'CV_Grid', 'CV_BtnApply', 'CV_LblStatus', 'CV_ChkOnlyChanges') { $c[$n] = $w.FindName($n) }
     $state = @{ Plan = $null; Table = $null }
-    $selCount = $script:UserGrid.SelectedItems.Count
+    $selCount = @($script:UserGrid.SelectedItems | Where-Object { [string]$_.Row['Cat'] -notin 'Groep', 'Contact' }).Count
     $c.CV_BtnExportSel.Content = "Exporteer selectie ($selCount)"
     $c.CV_BtnExportSel.IsEnabled = ($selCount -gt 0)
     $c.CV_BtnApply.IsEnabled = $false
@@ -4516,10 +4986,10 @@ function Show-CsvDialog {
         }
     }
 
-    $c.CV_BtnExportSel.Add_Click({ & $export @($script:UserGrid.SelectedItems | ForEach-Object { [string]$_.Row['Id'] }) })
+    $c.CV_BtnExportSel.Add_Click({ & $export @($script:UserGrid.SelectedItems | Where-Object { [string]$_.Row['Cat'] -notin 'Groep', 'Contact' } | ForEach-Object { [string]$_.Row['Id'] }) })
     $c.CV_BtnExportAll.Add_Click({
         if (-not $script:UserTable) { return }
-        & $export @($script:UserTable.DefaultView | ForEach-Object { [string]$_.Row['Id'] })
+        & $export @($script:UserTable.DefaultView | Where-Object { [string]$_.Row['Cat'] -notin 'Groep', 'Contact' } | ForEach-Object { [string]$_.Row['Id'] })
     })
     $c.CV_BtnTemplate.Add_Click({
         $file = & $saveDlg "Gebruikers-sjabloon.csv"
@@ -4562,6 +5032,674 @@ function Show-CsvDialog {
         Set-Status "CSV: $n item(s) in de wachtrij" "success"
     })
     [void]$w.ShowDialog()
+}
+
+#endregion
+
+#region --- Entra-groep uit CSV ---
+# Nieuwe Entra-groep (beveiligingsgroep of Microsoft 365-groep) aanmaken, of een
+# bestaande vullen, met leden uit een CSV-kolom met mailadressen. Adressen worden
+# opgezocht op UPN, primair mailadres en aliassen (proxyAddresses), dus ook gasten.
+# Aanmaken en leden toevoegen gaat als 1 item via de wachtrij.
+
+function Read-AddressCsv {
+    # Geeft @{ Headers; Rows }. Zonder kopregel (eerste regel bevat al een @)
+    # heten de kolommen 'Kolom 1', 'Kolom 2', ... Scheidingsteken ; , of tab.
+    param([string]$Path)
+    $lines = @((Read-TextFileAuto $Path) -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+    if (-not $lines.Count) { throw "Het bestand is leeg." }
+    $first = $lines[0]
+    $noHeader = ($first -match '@')
+    # Met kopregel bepaalt die het scheidingsteken, zonder kopregel alle regels
+    $sample = if ($noHeader) { $lines } else { @($first) }
+    $delim = ';'; $best = 0
+    foreach ($d in ';', ',', "`t") {
+        $n = ($sample | ForEach-Object { $_.Split($d).Count - 1 } | Measure-Object -Sum).Sum
+        if ($n -gt $best) { $best = $n; $delim = $d }
+    }
+    if ($noHeader) {
+        $max = ($lines | ForEach-Object { $_.Split($delim).Count } | Measure-Object -Maximum).Maximum
+        $headers = @(1..$max | ForEach-Object { "Kolom $_" })
+        $rows = @($lines | ConvertFrom-Csv -Delimiter $delim -Header $headers)
+    }
+    else {
+        if ($lines.Count -lt 2) { throw "De CSV bevat alleen een kopregel, geen adressen." }
+        $rows = @($lines | ConvertFrom-Csv -Delimiter $delim)
+        $headers = @($rows[0].PSObject.Properties.Name)
+    }
+    return @{ Headers = $headers; Rows = $rows }
+}
+
+function Get-AddressesFromColumn {
+    # Mailadressen uit 1 kolom, uniek en in volgorde. Ook "Naam <adres>",
+    # "smtp:adres" en meerdere adressen in 1 cel. Geeft @{ Addrs; Skipped }.
+    param($Rows, [string]$Column)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $list = New-Object System.Collections.Generic.List[string]
+    $skipped = 0
+    foreach ($r in @($Rows)) {
+        $cell = [string]$r.$Column
+        if (-not $cell.Trim()) { continue }
+        $ms = [regex]::Matches($cell, '[^\s<>;,"''()\[\]]+@[^\s<>;,"''()\[\]]+')
+        if (-not $ms.Count) { $skipped++; continue }
+        foreach ($m in $ms) {
+            $v = ($m.Value -replace '^(smtp|mailto):', '').Trim('.').ToLower()
+            if ($set.Add($v)) { $list.Add($v) }
+        }
+    }
+    return @{ Addrs = @($list); Skipped = $skipped }
+}
+
+function Resolve-EntraAddresses {
+    # Zoekt per adres de Entra-gebruiker: eerst op UPN/mail, daarna op alias.
+    # Geeft hashtable adres -> gebruiker (adressen zonder treffer ontbreken).
+    param([string[]]$Addresses)
+    $sel = 'id,displayName,userPrincipalName,mail,userType,accountEnabled'
+    $found = @{}
+    $todo = @($Addresses)
+    foreach ($pass in 'mail', 'alias') {
+        if (-not $todo.Count -or $script:StopRequested) { break }
+        $reqs = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $todo.Count; $i++) {
+            $a = $todo[$i].Replace("'", "''")
+            $f = if ($pass -eq 'mail') { "userPrincipalName eq '$a' or mail eq '$a'" } else { "proxyAddresses/any(p:p eq 'smtp:$a')" }
+            [void]$reqs.Add(@{ id = "$i"; method = 'GET'; url = "/users?`$filter=$([uri]::EscapeDataString($f))&`$select=$sel" })
+        }
+        $res = Invoke-GraphBatch -Requests $reqs -What "Adressen zoeken ($pass)"
+        $rest = @()
+        for ($i = 0; $i -lt $todo.Count; $i++) {
+            $x = $res["$i"]
+            $hit = if (Test-BatchOk $x) { @($x.body.value) | Select-Object -First 1 } else { $null }
+            if ($hit) { $found[$todo[$i]] = $hit } else { $rest += $todo[$i] }
+        }
+        $todo = $rest
+    }
+    return $found
+}
+
+function Get-EntraGroupKind {
+    param($Group)
+    $gt = @($Group.groupTypes)
+    if ($gt -contains 'DynamicMembership') { return 'Dynamische groep' }
+    if ($gt -contains 'Unified') { return 'Microsoft 365-groep' }
+    if ($Group.mailEnabled) { if ($Group.securityEnabled) { return 'Beveiligingsgroep met e-mail' } return 'Distributielijst' }
+    return 'Beveiligingsgroep'
+}
+
+function Add-EntraGroupToQueue {
+    # Data: Mode (New/Existing), GroupId (bij Existing), Name, Alias, Desc,
+    # Type (Security/Unified), Members (object-id's), Labels (id -> naam)
+    param([hashtable]$Data)
+    $n = @($Data.Members).Count
+    $text = if ($Data.Mode -eq 'New') {
+        $kind = if ($Data.Type -eq 'Unified') { 'Microsoft 365-groep (Entra)' } else { 'Beveiligingsgroep (Entra)' }
+        "$kind AANMAKEN: $($Data.Name) (alias $($Data.Alias)), $n lid/leden uit CSV"
+    }
+    else { "$n lid/leden TOEVOEGEN aan Entra-groep $($Data.Name) (uit CSV)" }
+    return (Add-QueueItem -Kind 'EntraGroup' -Target $Data.Name -Soort 'Entra-groep' -Text $text -Data $Data)
+}
+
+function Invoke-EntraGroupItem {
+    # Voert 1 EntraGroup-item uit: groep aanmaken (als nog niet gedaan) en leden
+    # toevoegen via $batch. GroupId en al toegevoegde leden worden in Data
+    # bewaard, zodat opnieuw proberen niet dubbel aanmaakt of toevoegt.
+    param($Item)
+    $d = $Item.Data
+    if ($d.Mode -in 'ToDynamic', 'ToStatic') { return (Invoke-EntraGroupTypeItem $Item) }
+    $created = $false
+    if (-not $d.GroupId) {
+        $body = [ordered]@{
+            displayName     = $d.Name
+            mailNickname    = $d.Alias
+            securityEnabled = ($d.Type -ne 'Unified')
+            mailEnabled     = ($d.Type -eq 'Unified')
+            groupTypes      = @()
+        }
+        if ($d.Type -eq 'Unified') { $body.groupTypes = @('Unified'); $body.visibility = 'Private' }
+        if ($d.Desc) { $body.description = $d.Desc }
+        $g = Invoke-Graph "$($script:GraphRoot)/groups" -Method POST -Body $body
+        $d.GroupId = [string]$g.id
+        $created = $true
+        Write-Log "Entra-groep aangemaakt: $($d.Name) (id $($d.GroupId))" "success"
+    }
+    $done = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($x in @($d.Done)) { if ($x) { [void]$done.Add([string]$x) } }
+    $todo = @(@($d.Members) | Where-Object { -not $done.Contains([string]$_) })
+    $errs = @{}
+    # 404 direct na aanmaken = groep nog niet gerepliceerd: tot 3x opnieuw
+    for ($attempt = 1; $attempt -le 4 -and $todo.Count -and -not $script:StopRequested; $attempt++) {
+        if ($attempt -gt 1) {
+            Write-Log "Groep/lid nog niet gevonden (replicatie), poging $attempt van 4 over 5 seconden" "warning"
+            for ($s = 0; $s -lt 10; $s++) { Start-Sleep -Milliseconds 500; Update-UI }
+        }
+        $reqs = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $todo.Count; $i++) {
+            [void]$reqs.Add(@{ id = "$i"; method = 'POST'; url = "/groups/$($d.GroupId)/members/`$ref"
+                               body = @{ '@odata.id' = "$($script:GraphRoot)/directoryObjects/$($todo[$i])" } })
+        }
+        $res = Invoke-GraphBatch -Requests $reqs -What "Leden $($d.Name)"
+        $retry = @()
+        for ($i = 0; $i -lt $todo.Count; $i++) {
+            $mid = [string]$todo[$i]
+            $x = $res["$i"]
+            $e = Get-BatchError $x
+            if ((Test-BatchOk $x) -or $e -match 'already exist') { [void]$done.Add($mid); $errs.Remove($mid) }
+            elseif ($x -and [int]$x.status -eq 404 -and $attempt -lt 4) { $retry += $mid; $errs[$mid] = $e }
+            else { $errs[$mid] = $e }
+        }
+        $todo = $retry
+    }
+    $d.Done = @($done)
+    $n = @($d.Members).Count
+    foreach ($mid in @($errs.Keys)) {
+        $lbl = if ($d.Labels -and $d.Labels[$mid]) { $d.Labels[$mid] } else { $mid }
+        Write-Log "$($d.Name): lid $lbl niet toegevoegd: $($errs[$mid])" "error"
+    }
+    if ($errs.Count) {
+        $first = @($errs.Values)[0]
+        throw "$($errs.Count) van $n lid/leden mislukt$(if ($created) { ' (groep is wel aangemaakt)' }): $first"
+    }
+    if ($d.Mode -eq 'New') { return "groep aangemaakt, $n lid/leden" }
+    return "$n lid/leden toegevoegd"
+}
+
+function Show-EntraGroupCsvDialog {
+    # Geeft $true als er iets in de wachtrij is gezet.
+    if (-not $script:GraphConnected) { Show-Msg "Verbind eerst met Microsoft Graph." "Entra-groep uit CSV" "OK" "Warning" | Out-Null; return $false }
+    $w = ConvertFrom-Xaml ($script:EntraGroupCsvXaml.Replace('{{STYLES}}', $script:StylesXaml))
+    $w.Owner = $script:Window
+    $c = @{}
+    foreach ($n in 'EG_RbNew', 'EG_RbExisting', 'EG_PnlNew', 'EG_PnlExisting', 'EG_TxtName', 'EG_CmbType', 'EG_TxtAlias', 'EG_TxtDesc',
+                   'EG_BtnPickGroup', 'EG_LblGroup', 'EG_BtnLoad', 'EG_LblFile', 'EG_CmbColumn', 'EG_ChkProblems', 'EG_Grid', 'EG_LblStatus', 'EG_BtnOk') {
+        $c[$n] = $w.FindName($n)
+    }
+    $root = $script:GraphRoot
+    $state = @{ Rows = $null; Addrs = @(); Skipped = 0; Found = @{}; Group = $null; MemberIds = $null; ToAdd = @(); Table = $null
+                AliasTouched = $false; Setting = $false; Queued = $false }
+    $msg = { param($t, $b = 'OK', $i = 'Warning') [System.Windows.MessageBox]::Show($w, $t, 'Entra-groep uit CSV', $b, $i) }
+
+    $render = {
+        $t = New-Table @('Adres', 'Naam', 'UPN', 'Type', 'Status')
+        $seen = @{}
+        $add = New-Object System.Collections.ArrayList
+        $nMem = 0; $nMiss = 0; $nDup = 0
+        foreach ($a in $state.Addrs) {
+            $u = $state.Found[$a]
+            $dr = $t.NewRow()
+            $dr['Adres'] = $a
+            if (-not $u) { $dr['Status'] = 'Niet gevonden in Entra'; $nMiss++ }
+            else {
+                $id = [string]$u.id
+                $dr['Naam'] = [string]$u.displayName
+                $dr['UPN'] = [string]$u.userPrincipalName
+                $dr['Type'] = if ($u.userType -eq 'Guest') { 'Gast' } else { 'Lid' }
+                if (-not $u.accountEnabled) { $dr['Type'] = "$($dr['Type']) (uitgeschakeld)" }
+                if ($seen.ContainsKey($id)) { $dr['Status'] = "Dubbel (zelfde account als $($seen[$id]))"; $nDup++ }
+                elseif ($state.MemberIds -and $state.MemberIds.Contains($id)) { $dr['Status'] = 'Al lid'; $nMem++; $seen[$id] = $a }
+                else { $dr['Status'] = 'Wordt toegevoegd'; [void]$add.Add(@{ Id = $id; Label = "$($u.displayName) <$($u.userPrincipalName)>" }); $seen[$id] = $a }
+            }
+            [void]$t.Rows.Add($dr)
+        }
+        $state.ToAdd = @($add)
+        $state.Table = $t
+        $c.EG_Grid.ItemsSource = $t.DefaultView
+        $t.DefaultView.RowFilter = if ($c.EG_ChkProblems.IsChecked) { "Status <> 'Wordt toegevoegd'" } else { '' }
+        if (-not $state.Rows) { $c.EG_LblStatus.Text = ''; return }
+        $parts = @("$($state.Addrs.Count) adres(sen): $($add.Count) toevoegen")
+        if ($nMem) { $parts += "$nMem al lid" }
+        if ($nMiss) { $parts += "$nMiss niet gevonden" }
+        if ($nDup) { $parts += "$nDup dubbel" }
+        if ($state.Skipped) { $parts += "$($state.Skipped) cel(len) zonder mailadres overgeslagen" }
+        $c.EG_LblStatus.Text = $parts -join ', '
+    }
+
+    $resolve = {
+        $col = [string]$c.EG_CmbColumn.SelectedItem
+        if (-not $state.Rows -or -not $col) { return }
+        $x = Get-AddressesFromColumn -Rows $state.Rows -Column $col
+        $state.Addrs = @($x.Addrs); $state.Skipped = $x.Skipped
+        $state.Found = @{}
+        if ($state.Addrs.Count) {
+            $w.Cursor = [System.Windows.Input.Cursors]::Wait
+            $c.EG_LblStatus.Text = "$($state.Addrs.Count) adres(sen) opzoeken in Entra..."; Update-UI
+            try { $state.Found = Resolve-EntraAddresses $state.Addrs }
+            catch { & $msg "Opzoeken in Entra mislukt:`n$_" 'OK' 'Error' | Out-Null }
+            finally { $w.Cursor = $null }
+        }
+        & $render
+    }
+
+    $updateMode = {
+        $new = [bool]$c.EG_RbNew.IsChecked
+        $c.EG_PnlNew.Visibility = if ($new) { 'Visible' } else { 'Collapsed' }
+        $c.EG_PnlExisting.Visibility = if ($new) { 'Collapsed' } else { 'Visible' }
+        $state.MemberIds = if ($new) { $null } else { $state.ExistingIds }
+        & $render
+    }
+
+    $pickGroup = {
+        $sel = 'id,displayName,mail,groupTypes,securityEnabled,mailEnabled,onPremisesSyncEnabled'
+        $g = Show-Picker -Title 'Entra-groep kiezen' -Prompt 'Zoek op (begin van) de groepsnaam. Leeg = eerste 100 groepen.' -Search {
+            param($text)
+            $text = ([string]$text).Trim().Replace('"', '')
+            $res = if ($text) {
+                $q = [uri]::EscapeDataString("`"displayName:$text`"")
+                @((Invoke-Graph "$root/groups?`$search=$q&`$select=$sel&`$top=100&`$count=true" -Headers @{ ConsistencyLevel = 'eventual' }).value)
+            } else { @((Invoke-Graph "$root/groups?`$select=$sel&`$top=100").value) }
+            foreach ($r in @($res | Sort-Object { [string]$_.displayName })) {
+                $extra = @(Get-EntraGroupKind $r)
+                if ($r.mail) { $extra += [string]$r.mail }
+                if ($r.onPremisesSyncEnabled) { $extra += 'gesynchroniseerd uit AD' }
+                @{ Label = "$($r.displayName)   ($($extra -join ', '))"; Group = $r }
+            }
+        }
+        if (-not $g) { return }
+        $r = $g.Group
+        $kind = Get-EntraGroupKind $r
+        $why = if ($kind -eq 'Dynamische groep') { 'Dit is een dynamische groep: de leden volgen uit een regel en kunnen niet handmatig worden toegevoegd.' }
+               elseif ($r.onPremisesSyncEnabled) { 'Deze groep komt uit de lokale Active Directory (sync). Leden toevoegen moet daar gebeuren.' }
+               elseif ($kind -in 'Distributielijst', 'Beveiligingsgroep met e-mail') { "Dit is een $($kind.ToLower()). Leden daarvan gaan via Exchange: gebruik 'Alle ontvangers...'." }
+        if ($why) { & $msg $why | Out-Null; return }
+        $w.Cursor = [System.Windows.Input.Cursors]::Wait
+        try {
+            $ids = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($m in (Get-GraphPaged "$root/groups/$($r.id)/members?`$select=id&`$top=999")) { [void]$ids.Add([string]$m.id) }
+        }
+        catch { & $msg "Leden van de groep ophalen mislukt:`n$_" 'OK' 'Error' | Out-Null; return }
+        finally { $w.Cursor = $null }
+        $state.Group = $r
+        $state.ExistingIds = $ids
+        $c.EG_LblGroup.Text = "$($r.displayName)  ($kind, $($ids.Count) huidige leden)"
+        $c.EG_LblGroup.Foreground = New-Brush '#107C10'
+        & $updateMode
+    }
+
+    $loadCsv = {
+        $d = New-Object Microsoft.Win32.OpenFileDialog
+        $d.Filter = "CSV of tekst (*.csv;*.txt)|*.csv;*.txt|Alle bestanden (*.*)|*.*"
+        if (-not $d.ShowDialog($w)) { return }
+        try { $csv = Read-AddressCsv $d.FileName }
+        catch { & $msg "CSV inlezen mislukt:`n$_" 'OK' 'Error' | Out-Null; return }
+        $state.Rows = $csv.Rows
+        $c.EG_LblFile.Text = "$($d.FileName)  ($($csv.Rows.Count) regels)"
+        # Kolom kiezen: meeste cellen met een @, bij gelijkspel een kolomnaam met mail/upn
+        $best = $null; $bestScore = -1
+        foreach ($h in $csv.Headers) {
+            $n = @($csv.Rows | Where-Object { [string]$_.$h -match '@' }).Count
+            $score = $n * 2 + $(if ($h -match 'mail|upn|principal|adres|address') { 1 } else { 0 })
+            if ($score -gt $bestScore) { $best = $h; $bestScore = $score }
+        }
+        $state.Setting = $true
+        $c.EG_CmbColumn.ItemsSource = @($csv.Headers)
+        $c.EG_CmbColumn.SelectedItem = $best
+        $c.EG_CmbColumn.IsEnabled = ($csv.Headers.Count -gt 1)
+        $state.Setting = $false
+        & $resolve
+    }
+
+    $submit = {
+        $new = [bool]$c.EG_RbNew.IsChecked
+        $open = @($script:Queue | Where-Object { (Test-QueueOpen $_) -and $_.Kind -eq 'EntraGroup' })
+        if ($new) {
+            $name = $c.EG_TxtName.Text.Trim()
+            if (-not $name) { & $msg 'Vul een naam in voor de nieuwe groep.' | Out-Null; return }
+            $alias = $c.EG_TxtAlias.Text.Trim()
+            if (-not $alias) { $alias = ConvertTo-GroupAlias $name }
+            if ($alias -notmatch '^[A-Za-z0-9._-]{1,64}$') { & $msg "Alias '$alias' is ongeldig. Gebruik alleen letters, cijfers, punt, - en _ (max. 64 tekens)." | Out-Null; return }
+            $type = if ($c.EG_CmbType.SelectedIndex -eq 1) { 'Unified' } else { 'Security' }
+            if (@($open | Where-Object { $_.Data.Mode -eq 'New' -and ($_.Data.Name -eq $name -or $_.Data.Alias -eq $alias) }).Count) {
+                & $msg "Er staat al een nieuwe Entra-groep '$name' / alias '$alias' in de wachtrij." | Out-Null; return
+            }
+            try {
+                $flt = [uri]::EscapeDataString("displayName eq '$($name.Replace("'", "''"))' or mailNickname eq '$($alias.Replace("'", "''"))'")
+                $dup = @((Invoke-Graph "$root/groups?`$filter=$flt&`$select=id,displayName,mailNickname,groupTypes,mailEnabled,securityEnabled").value)
+            }
+            catch { $dup = @() }
+            if ($type -eq 'Unified' -and @($dup | Where-Object { $_.mailNickname -eq $alias }).Count) {
+                & $msg "De alias '$alias' is al in gebruik door groep '$(@($dup | Where-Object { $_.mailNickname -eq $alias })[0].displayName)'. Kies een andere alias." | Out-Null; return
+            }
+            $same = @($dup | Where-Object { $_.displayName -eq $name })
+            if ($same.Count -and (& $msg "Er bestaat al een groep met de naam '$name' ($(Get-EntraGroupKind $same[0])).`n`nToch een nieuwe groep met dezelfde naam aanmaken?`n(Wil je de bestaande vullen: kies 'Bestaande Entra-groep vullen'.)" 'YesNo' 'Warning') -ne 'Yes') { return }
+            $data = @{ Mode = 'New'; GroupId = ''; Name = $name; Alias = $alias; Desc = $c.EG_TxtDesc.Text.Trim(); Type = $type }
+        }
+        else {
+            if (-not $state.Group) { & $msg 'Kies eerst de groep die je wilt vullen.' | Out-Null; return }
+            $data = @{ Mode = 'Existing'; GroupId = [string]$state.Group.id; Name = [string]$state.Group.displayName; Alias = ''; Desc = ''; Type = '' }
+        }
+        $members = @($state.ToAdd)
+        if (-not $members.Count) {
+            if (-not $new) { & $msg 'Er zijn geen nieuwe leden om toe te voegen. Kies eerst een CSV met mailadressen.' | Out-Null; return }
+            if ((& $msg "Er zijn geen leden gevonden om toe te voegen.`n`nAlleen de lege groep '$name' aanmaken?" 'YesNo' 'Question') -ne 'Yes') { return }
+        }
+        $miss = @($state.Table.Select("Status = 'Niet gevonden in Entra'")).Count
+        if ($miss -and (& $msg "$miss adres(sen) zijn niet gevonden in Entra en worden overgeslagen.`n`nDoorgaan met de $($members.Count) gevonden leden?" 'YesNo' 'Question') -ne 'Yes') { return }
+        $labels = @{}
+        foreach ($m in $members) { $labels[$m.Id] = $m.Label }
+        $data.Members = @($members | ForEach-Object { $_.Id })
+        $data.Labels = $labels
+        $data.Done = @()
+        if (-not (Add-EntraGroupToQueue $data)) { & $msg 'Dit staat al in de wachtrij.' | Out-Null; return }
+        Update-QueueSummary
+        Write-Log "Entra-groep in wachtrij: $($data.Name) ($($members.Count) lid/leden uit CSV)" "info"
+        $state.Queued = $true
+        $w.DialogResult = $true
+    }
+
+    $c.EG_RbNew.Add_Click($updateMode)
+    $c.EG_RbExisting.Add_Click($updateMode)
+    $c.EG_TxtName.Add_TextChanged({
+        if (-not $state.AliasTouched) { $state.Setting = $true; $c.EG_TxtAlias.Text = ConvertTo-GroupAlias $c.EG_TxtName.Text; $state.Setting = $false }
+    })
+    $c.EG_TxtAlias.Add_TextChanged({ if (-not $state.Setting) { $state.AliasTouched = [bool]$c.EG_TxtAlias.Text } })
+    $c.EG_BtnPickGroup.Add_Click($pickGroup)
+    $c.EG_BtnLoad.Add_Click($loadCsv)
+    $c.EG_CmbColumn.Add_SelectionChanged({ if (-not $state.Setting) { & $resolve } })
+    $c.EG_ChkProblems.Add_Click({ if ($state.Table) { & $render } })
+    $c.EG_BtnOk.Add_Click($submit)
+    $w.Add_ContentRendered({ [void]$c.EG_TxtName.Focus() })
+    & $updateMode
+
+    [void]$w.ShowDialog()
+    return [bool]$state.Queued
+}
+
+function Invoke-EntraGroupTypeItem {
+    # Membership type van een Entra-groep omzetten: Assigned <-> Dynamic.
+    # Controleert eerst de actuele stand, zodat opnieuw uitvoeren veilig is.
+    param($Item)
+    $d = $Item.Data
+    $uri = "$($script:GraphRoot)/groups/$($d.GroupId)"
+    $g = Invoke-Graph "$uri`?`$select=id,displayName,groupTypes,membershipRule,membershipRuleProcessingState,onPremisesSyncEnabled"
+    if ($g.onPremisesSyncEnabled) { throw "groep komt uit de lokale AD (sync); wijzig het membership type daar" }
+    $types = New-Object System.Collections.ArrayList
+    foreach ($t in @($g.groupTypes)) { if ($t) { [void]$types.Add([string]$t) } }
+    $isDyn = $types -contains 'DynamicMembership'
+
+    if ($d.Mode -eq 'ToStatic') {
+        if (-not $isDyn) { return 'was al Assigned' }
+        if ($g.membershipRule) { Write-Log "$($d.Name): oude membership rule (voor herstel): $($g.membershipRule)" "info" }
+        $types.Remove('DynamicMembership')
+        Invoke-Graph $uri -Method PATCH -Body @{ groupTypes = @($types.ToArray()); membershipRuleProcessingState = 'Paused' } | Out-Null
+        $script:DynGroupCache = $null
+        return 'omgezet naar Assigned, huidige leden blijven staan'
+    }
+
+    if ($isDyn) {
+        if (([string]$g.membershipRule).Trim() -eq ([string]$d.Rule).Trim()) { return 'was al Dynamic met deze rule' }
+        throw "groep is inmiddels al Dynamic (met een andere rule); niets gewijzigd"
+    }
+    [void]$types.Add('DynamicMembership')
+    $proc = if ($d.Paused) { 'Paused' } else { 'On' }
+    Invoke-Graph $uri -Method PATCH -Body @{ groupTypes = @($types.ToArray()); membershipRule = [string]$d.Rule; membershipRuleProcessingState = $proc } | Out-Null
+    $script:DynGroupCache = $null
+    return "omgezet naar Dynamic (rule processing $proc)"
+}
+
+function Show-GroupTypeDialog {
+    # Membership type van een Entra-groep wijzigen (Assigned <-> Dynamic).
+    # Geeft $true als er iets in de wachtrij is gezet.
+    param([string]$GroupId, $Owner = $script:Window)
+    $title = 'Membership type wijzigen'
+    if (-not $script:GraphConnected) { Show-Msg "Verbind eerst met Microsoft Graph." $title "OK" "Warning" | Out-Null; return $false }
+    $w = ConvertFrom-Xaml ($script:GroupTypeXaml.Replace('{{STYLES}}', $script:StylesXaml))
+    $w.Owner = $Owner
+    $c = @{}
+    foreach ($n in 'GT_BtnPick', 'GT_LblGroup', 'GT_LblDirection', 'GT_GrpChange', 'GT_PnlDyn', 'GT_CmbField', 'GT_CmbOp', 'GT_TxtValue',
+                   'GT_BtnAnd', 'GT_BtnOr', 'GT_BtnCopyRule', 'GT_TxtRule', 'GT_ChkPaused', 'GT_PnlStatic', 'GT_TxtOldRule',
+                   'GT_LblImpact', 'GT_ChkBackup', 'GT_LblStatus', 'GT_BtnOk') {
+        $c[$n] = $w.FindName($n)
+    }
+    $root = $script:GraphRoot
+    $sel = 'id,displayName,mail,groupTypes,securityEnabled,mailEnabled,onPremisesSyncEnabled,isAssignableToRole,membershipRule,membershipRuleProcessingState'
+    $state = @{ Group = $null; Members = @(); ToDynamic = $false; Unified = $false; Queued = $false }
+    $msg = { param($t, $b = 'OK', $i = 'Warning') [System.Windows.MessageBox]::Show($w, $t, $title, $b, $i) }
+    $arrow = [char]0x2192
+
+    $c.GT_CmbOp.ItemsSource = @('-eq', '-ne', '-startsWith', '-notStartsWith', '-contains', '-notContains', '-match', '-notMatch', '-in', '-notIn')
+    $c.GT_CmbOp.SelectedIndex = 0
+
+    $fillFields = {
+        $f = if ($state.Unified) { @($script:DynRuleFields | Where-Object { $_ -like 'user.*' }) } else { @($script:DynRuleFields) }
+        $c.GT_CmbField.ItemsSource = $f
+        $c.GT_CmbField.Text = 'user.department'
+    }
+
+    $ruleTarget = {
+        param([string]$Rule)
+        $u = $Rule -match '(?i)\buser\.'
+        $dv = $Rule -match '(?i)\bdevice\.'
+        if ($u -and $dv) { return 'Mixed' }
+        if ($dv) { return 'Device' }
+        if ($u) { return 'User' }
+        return ''
+    }
+
+    $updateImpact = {
+        if (-not $state.Group) { $c.GT_LblImpact.Text = ''; return }
+        $m = @($state.Members)
+        $nU = @($m | Where-Object { $_['@odata.type'] -eq '#microsoft.graph.user' }).Count
+        $nD = @($m | Where-Object { $_['@odata.type'] -eq '#microsoft.graph.device' }).Count
+        $nO = $m.Count - $nU - $nD
+        $summary = "De groep heeft nu $($m.Count) lid/leden ($nU gebruiker(s), $nD apparaat/apparaten, $nO overig zoals geneste groepen)."
+        if ($state.ToDynamic) {
+            $tgt = & $ruleTarget $c.GT_TxtRule.Text
+            $lines = @($summary, "Na omzetten bepaalt de membership rule de leden: wie er niet aan voldoet wordt verwijderd, wie er wel aan voldoet wordt toegevoegd. Owners blijven staan. Tot de rule verwerkt is kunnen leden tijdelijk toegang kwijt zijn (apps, licenties, Intune). Vereist Entra ID P1.")
+            if ($nO) { $lines += "Let op: $nO overig(e) lid/leden (geneste groepen, service principals, contacten) kunnen niet in een Dynamic group en worden verwijderd." }
+            if ($tgt -eq 'User' -and $nD) { $lines += "Let op: de rule is Dynamic User, dus de $nD apparaat/apparaten worden verwijderd." }
+            if ($tgt -eq 'Device' -and $nU) { $lines += "Let op: de rule is Dynamic Device, dus de $nU gebruiker(s) worden verwijderd." }
+            $c.GT_LblImpact.Text = $lines -join "`n"
+        }
+        else {
+            $c.GT_LblImpact.Text = "$summary`nNa omzetten blijven alle huidige leden als vaste (Assigned) leden staan; de rule wordt niet meer toegepast. Daarna kun je handmatig leden toevoegen en verwijderen. De oude rule wordt in het log gezet, zodat je hem later kunt terugzetten."
+        }
+    }
+
+    $setGroup = {
+        param($r)
+        $types = @($r.groupTypes | Where-Object { $_ })
+        $isDyn = $types -contains 'DynamicMembership'
+        $isUni = $types -contains 'Unified'
+        $kind = Get-EntraGroupKind @{ groupTypes = @($types | Where-Object { $_ -ne 'DynamicMembership' }); mailEnabled = $r.mailEnabled; securityEnabled = $r.securityEnabled }
+        if ($r.onPremisesSyncEnabled) { & $msg "Deze groep komt uit de lokale Active Directory (sync). Het membership type kan alleen daar worden gewijzigd." | Out-Null; return }
+        if ($r.mailEnabled -and -not $isUni) { & $msg "Dit is een $($kind.ToLower()) (Exchange). Die kan in Entra niet Dynamic worden gemaakt. Gebruik in Exchange een dynamische distributielijst ('Nieuwe groep / lijst...')." | Out-Null; return }
+        if (-not $isDyn -and $r.isAssignableToRole) { & $msg "Deze groep is role-assignable (Entra-rollen toewijsbaar). Zo'n groep kan niet Dynamic worden." | Out-Null; return }
+        $w.Cursor = [System.Windows.Input.Cursors]::Wait
+        try {
+            $c.GT_LblStatus.Text = 'Leden ophalen...'; Update-UI
+            $members = Get-GraphPaged "$root/groups/$($r.id)/members?`$select=id,displayName,userPrincipalName,mail&`$top=999"
+        }
+        catch { & $msg "Leden van de groep ophalen mislukt:`n$_" 'OK' 'Error' | Out-Null; return }
+        finally { $w.Cursor = $null; $c.GT_LblStatus.Text = '' }
+
+        $state.Group = $r
+        $state.Members = @($members)
+        $state.ToDynamic = -not $isDyn
+        $state.Unified = $isUni
+        $cur = if ($isDyn) { if ((& $ruleTarget ([string]$r.membershipRule)) -eq 'Device') { 'Dynamic Device' } else { 'Dynamic User' } } else { 'Assigned' }
+        $c.GT_LblGroup.Text = "$($r.displayName)  ($kind, membership type: $cur, $($state.Members.Count) leden)"
+        $c.GT_LblGroup.Foreground = New-Brush '#107C10'
+        $c.GT_LblDirection.Text = if ($isDyn) { "$cur  $arrow  Assigned" } else { "Assigned  $arrow  Dynamic" }
+        $c.GT_PnlDyn.Visibility = if ($isDyn) { 'Collapsed' } else { 'Visible' }
+        $c.GT_PnlStatic.Visibility = if ($isDyn) { 'Visible' } else { 'Collapsed' }
+        if ($isDyn) {
+            $proc = switch ([string]$r.membershipRuleProcessingState) { 'On' { 'On' } 'Paused' { 'Paused' } default { [string]$r.membershipRuleProcessingState } }
+            $c.GT_TxtOldRule.Text = "$([string]$r.membershipRule)`r`n`r`n(Rule processing: $proc)"
+            $c.GT_BtnOk.Content = 'Naar wachtrij: omzetten naar Assigned'
+        }
+        else {
+            & $fillFields
+            $c.GT_BtnOk.Content = 'Naar wachtrij: omzetten naar Dynamic'
+        }
+        $c.GT_ChkBackup.IsEnabled = ($state.Members.Count -gt 0)
+        $c.GT_ChkBackup.IsChecked = ($state.Members.Count -gt 0)
+        $c.GT_GrpChange.IsEnabled = $true
+        $c.GT_BtnOk.IsEnabled = $true
+        & $updateImpact
+    }
+
+    $pickGroup = {
+        $g = Show-Picker -Title 'Entra-groep kiezen' -Prompt 'Zoek op (begin van) de groepsnaam. Leeg = eerste 100 groepen.' -Search {
+            param($text)
+            $text = ([string]$text).Trim().Replace('"', '')
+            $res = if ($text) {
+                $q = [uri]::EscapeDataString("`"displayName:$text`"")
+                @((Invoke-Graph "$root/groups?`$search=$q&`$select=$sel&`$top=100&`$count=true" -Headers @{ ConsistencyLevel = 'eventual' }).value)
+            } else { @((Invoke-Graph "$root/groups?`$select=$sel&`$top=100").value) }
+            foreach ($r in @($res | Sort-Object { [string]$_.displayName })) {
+                $mt = if (@($r.groupTypes) -contains 'DynamicMembership') { 'Dynamic' } else { 'Assigned' }
+                $base = Get-EntraGroupKind @{ groupTypes = @(@($r.groupTypes) | Where-Object { $_ -ne 'DynamicMembership' }); mailEnabled = $r.mailEnabled; securityEnabled = $r.securityEnabled }
+                $extra = @($mt, $base)
+                if ($r.mail) { $extra += [string]$r.mail }
+                if ($r.onPremisesSyncEnabled) { $extra += 'gesynchroniseerd uit AD' }
+                @{ Label = "$($r.displayName)   ($($extra -join ', '))"; Group = $r }
+            }
+        }
+        if ($g) { & $setGroup $g.Group }
+    }
+
+    $quote = { param([string]$v) '"' + $v.Replace('"', '`"') + '"' }
+
+    $addClause = {
+        param([string]$Join)
+        $field = ([string]$c.GT_CmbField.Text).Trim()
+        $op = [string]$c.GT_CmbOp.SelectedItem
+        $val = $c.GT_TxtValue.Text.Trim()
+        if ($field -notmatch '^(?i)(user|device)\.\w+$') { & $msg "Kies een veld (property), bijv. user.department." | Out-Null; return }
+        if ($state.Unified -and $field -like 'device.*') { & $msg "Een Microsoft 365-groep kan alleen Dynamic User zijn (geen device-properties)." | Out-Null; return }
+        if (-not $val) { & $msg "Vul een waarde (value) in." | Out-Null; return }
+        $prop = ($field -split '\.', 2)[1].ToLower()
+        $guidRx = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+        $clause = switch -Regex ($prop) {
+            '^memberof$' {
+                $ids = @([regex]::Matches($val, $guidRx) | ForEach-Object { "'$($_.Value)'" })
+                if (-not $ids.Count) { & $msg "Geef bij memberOf het object-id (GUID) van de groep(en) op, gescheiden door komma's." | Out-Null; return }
+                "$field -any (group.objectId -in [$($ids -join ', ')])"
+            }
+            '^assignedplans$' {
+                if ($val -notmatch "^$guidRx$") { & $msg "Geef bij assignedPlans het servicePlanId (GUID) op." | Out-Null; return }
+                "$field -any (assignedPlan.servicePlanId -eq `"$val`" -and assignedPlan.capabilityStatus -eq `"Enabled`")"
+            }
+            '^(othermails|proxyaddresses|devicephysicalids)$' {
+                "$field -any (_ $op $(& $quote $val))"
+            }
+            '^(accountenabled|dirsyncenabled|isrooted)$' {
+                if ($val -notmatch '^(?i)(true|false)$') { & $msg "Bij $field is de waarde true of false." | Out-Null; return }
+                "$field $op $($val.ToLower())"
+            }
+            default {
+                if ($op -in '-in', '-notIn') {
+                    $items = @($val -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object { & $quote $_ })
+                    "$field $op [$($items -join ',')]"
+                }
+                else { "$field $op $(& $quote $val)" }
+            }
+        }
+        if (-not $clause) { return }
+        $cur = $c.GT_TxtRule.Text.Trim()
+        $c.GT_TxtRule.Text = if ($cur) { "$cur $Join $clause" } else { $clause }
+        $c.GT_TxtValue.Text = ''
+        [void]$c.GT_TxtValue.Focus()
+    }
+
+    $copyRule = {
+        $w.Cursor = [System.Windows.Input.Cursors]::Wait
+        try { $all = Get-AllDynamicGroups }
+        catch { & $msg "Dynamic groups ophalen mislukt:`n$_" 'OK' 'Error' | Out-Null; return }
+        finally { $w.Cursor = $null }
+        $g = Show-Picker -Title 'Membership rule overnemen' -Prompt 'Zoek een Dynamic group op naam of op tekst in de rule. Leeg = alle.' -Search {
+            param($text)
+            $t = ([string]$text).Trim()
+            foreach ($x in @($all | Where-Object { -not $t -or $_.displayName -like "*$t*" -or [string]$_.membershipRule -like "*$t*" } | Sort-Object { [string]$_.displayName })) {
+                $rule = ([string]$x.membershipRule -replace '\s+', ' ').Trim()
+                if ($rule.Length -gt 90) { $rule = $rule.Substring(0, 90) + '...' }
+                @{ Label = "$($x.displayName)   [$rule]"; Group = $x }
+            }
+        }
+        if (-not $g) { return }
+        $rule = [string]$g.Group.membershipRule
+        if ($c.GT_TxtRule.Text.Trim() -and (& $msg "De huidige rule vervangen door die van '$($g.Group.displayName)'?" 'YesNo' 'Question') -ne 'Yes') { return }
+        $c.GT_TxtRule.Text = $rule
+    }
+
+    $submit = {
+        if (-not $state.Group) { & $msg 'Kies eerst een groep.' | Out-Null; return }
+        $r = $state.Group
+        $name = [string]$r.displayName
+        $open = @($script:Queue | Where-Object { (Test-QueueOpen $_) -and $_.Kind -eq 'EntraGroup' -and $_.Data.Mode -in 'ToDynamic', 'ToStatic' -and $_.Data.GroupId -eq [string]$r.id })
+        if ($open.Count) { & $msg "Voor '$name' staat al een membership type-wijziging in de wachtrij." | Out-Null; return }
+        $n = @($state.Members).Count
+
+        if ($state.ToDynamic) {
+            $rule = ($c.GT_TxtRule.Text -replace '[\r\n]+', ' ').Trim()
+            $errs = @()
+            if (-not $rule) { $errs += 'Vul een membership rule in.' }
+            elseif ($rule.Length -gt 3072) { $errs += "De rule is te lang ($($rule.Length) tekens, max. 3072)." }
+            else {
+                $tgt = & $ruleTarget $rule
+                if (-not $tgt) { $errs += 'De rule bevat geen user.- of device.-property.' }
+                if ($tgt -eq 'Mixed') { $errs += 'Een rule kan niet zowel user.- als device.-properties bevatten.' }
+                if ($state.Unified -and $tgt -eq 'Device') { $errs += 'Een Microsoft 365-groep kan alleen Dynamic User zijn.' }
+                if ((([regex]::Matches($rule, '(?<!`)"')).Count % 2) -ne 0) { $errs += 'De aanhalingstekens (") in de rule zijn niet gesloten.' }
+                if (([regex]::Matches($rule, '\(')).Count -ne ([regex]::Matches($rule, '\)')).Count) { $errs += 'De haakjes in de rule kloppen niet.' }
+            }
+            if ($errs.Count) { & $msg ($errs -join "`n") | Out-Null; return }
+            $kindTxt = if ($tgt -eq 'Device') { 'Dynamic Device' } else { 'Dynamic User' }
+            $paused = [bool]$c.GT_ChkPaused.IsChecked
+            $q = "'$name' omzetten van Assigned naar $kindTxt?`n`nMembership rule:`n$rule`n`nRule processing: $(if ($paused) { 'Paused' } else { 'On' })`n`nDe $n huidige leden worden vervangen door wie aan de rule voldoet. Leden die niet voldoen verliezen hun lidmaatschap (en daarmee eventueel toegang, licenties of Intune-toewijzingen)."
+            if ((& $msg $q 'YesNo' 'Warning') -ne 'Yes') { return }
+            $data = @{ Mode = 'ToDynamic'; GroupId = [string]$r.id; Name = $name; Rule = $rule; Paused = $paused }
+            $text = "Membership type WIJZIGEN: Assigned $arrow $kindTxt ($rule)"
+        }
+        else {
+            $q = "'$name' omzetten van Dynamic naar Assigned?`n`nDe $n huidige leden blijven als vaste leden staan en de membership rule wordt niet meer toegepast."
+            if ((& $msg $q 'YesNo' 'Question') -ne 'Yes') { return }
+            $data = @{ Mode = 'ToStatic'; GroupId = [string]$r.id; Name = $name; OldRule = [string]$r.membershipRule }
+            $text = "Membership type WIJZIGEN: Dynamic $arrow Assigned ($n huidige leden blijven)"
+        }
+
+        if ($c.GT_ChkBackup.IsChecked -and $n) {
+            $d = New-Object Microsoft.Win32.SaveFileDialog
+            $d.Filter = "CSV (*.csv)|*.csv"
+            $d.FileName = "Leden-$(($name -replace '[\\/:*?""<>|]', '_'))-$(Get-Date -Format 'yyyyMMdd-HHmm').csv"
+            if (-not $d.ShowDialog($w)) { & $msg 'Geen back-up opgeslagen; er is niets in de wachtrij gezet. Zet het vinkje uit als je geen back-up wilt.' 'OK' 'Information' | Out-Null; return }
+            try {
+                $state.Members | ForEach-Object {
+                    [pscustomobject]@{
+                        Naam = [string]$_.displayName; UPN = [string]$_.userPrincipalName; Mail = [string]$_.mail
+                        Type = ([string]$_['@odata.type']) -replace '#microsoft\.graph\.', ''; Id = [string]$_.id
+                    }
+                } | Export-Csv -Path $d.FileName -NoTypeInformation -Delimiter ';' -Encoding UTF8
+                Write-Log "Back-up leden van $name opgeslagen: $($d.FileName) ($n)" "success"
+            }
+            catch { & $msg "Back-up opslaan mislukt:`n$_`n`nEr is niets in de wachtrij gezet." 'OK' 'Error' | Out-Null; return }
+        }
+
+        if (-not (Add-QueueItem -Kind 'EntraGroup' -Target $name -Soort 'Entra-groep' -Text $text -Data $data)) { & $msg 'Dit staat al in de wachtrij.' | Out-Null; return }
+        Update-QueueSummary
+        Write-Log "In wachtrij: $name - $text" "info"
+        $state.Queued = $true
+        $w.DialogResult = $true
+    }
+
+    $c.GT_BtnPick.Add_Click($pickGroup)
+    $c.GT_BtnAnd.Add_Click({ & $addClause '-and' })
+    $c.GT_BtnOr.Add_Click({ & $addClause '-or' })
+    $c.GT_BtnCopyRule.Add_Click($copyRule)
+    $c.GT_TxtRule.Add_TextChanged({ & $updateImpact })
+    $c.GT_TxtValue.Add_KeyDown({ if ($_.Key -eq 'Return') { & $addClause '-and'; $_.Handled = $true } })
+    $c.GT_BtnOk.Add_Click($submit)
+    $w.Add_ContentRendered({
+        if ($GroupId) {
+            $w.Cursor = [System.Windows.Input.Cursors]::Wait
+            try { $g = Invoke-Graph "$root/groups/$GroupId`?`$select=$sel" }
+            catch { & $msg "Groep ophalen mislukt:`n$_" 'OK' 'Error' | Out-Null; return }
+            finally { $w.Cursor = $null }
+            & $setGroup $g
+        }
+    })
+
+    [void]$w.ShowDialog()
+    return [bool]$state.Queued
 }
 
 #endregion
@@ -4939,7 +6077,10 @@ function Show-OverviewDialog {
 
     # Meerdere geselecteerd = alleen die; anders alle zichtbare gebruikers
     $picked = @($script:UserGrid.SelectedItems)
-    $ids = if ($picked.Count -gt 1) { @($picked | ForEach-Object { [string]$_.Row['Id'] }) } else { @($script:UserTable.DefaultView | ForEach-Object { [string]$_.Row['Id'] }) }
+    # Alleen gebruikers (groepen/contacten in de lijst overslaan)
+    $src = if ($picked.Count -gt 1) { @($picked | ForEach-Object { $_.Row }) } else { @($script:UserTable.DefaultView | ForEach-Object { $_.Row }) }
+    $ids = @($src | Where-Object { [string]$_['Cat'] -notin 'Groep', 'Contact' } | ForEach-Object { [string]$_['Id'] })
+    if ($ids.Count -eq 0) { Show-Msg "Er staan geen gebruikers in de selectie of het filter (alleen groepen/contactpersonen)." "Overzicht" "OK" "Warning" | Out-Null; return }
 
     $users = $null
     Start-LongOp "Overzicht laden: $($ids.Count) gebruiker(s)..."
@@ -5271,16 +6412,26 @@ $script:MainXaml = @'
           <StackPanel>
             <DockPanel>
               <Button x:Name="BtnSearch" DockPanel.Dock="Right" Content="Laden" Margin="8,0,0,6"/>
-              <TextBlock Text="Zoeken in Entra:" VerticalAlignment="Center" Margin="0,0,6,6" Width="95"/>
+              <TextBlock Text="Zoeken:" VerticalAlignment="Center" Margin="0,0,6,6" Width="95"/>
               <TextBox x:Name="TxtSearch" Height="28" VerticalContentAlignment="Center" Margin="0,0,0,6"
-                       ToolTip="Zoekt op naam, UPN en e-mail (begint met). Leeg = ALLE gebruikers laden."/>
+                       ToolTip="Zoekt in gebruikers (ook gedeelde/ruimte-mailboxen en gasten), groepen (Microsoft 365, security, distributielijsten, dynamic) en - met Exchange-verbinding - contactpersonen. Op naam, UPN en e-mail (begint met). Meerdere termen scheiden met ; of , (bijv. jan; sales; @contoso.nl). @domein = alles met UPN, mailadres of alias op dat domein. Leeg = ALLES laden."/>
             </DockPanel>
             <DockPanel>
+              <Button x:Name="BtnDomains" DockPanel.Dock="Right" Content="Domein: alle" Margin="8,0,0,6" Padding="10,4" Style="{StaticResource BtnGray}"
+                      ToolTip="Filter op 1 of meer domeinen (UPN, mailadres of alias)"/>
               <TextBlock Text="Filter in lijst:" VerticalAlignment="Center" Margin="0,0,6,6" Width="95"/>
               <TextBox x:Name="TxtFilter" Height="28" VerticalContentAlignment="Center" Margin="0,0,0,6"
-                       ToolTip="Filtert direct op naam, UPN, afdeling, functie en bedrijf"/>
+                       ToolTip="Filtert direct op naam, UPN, mailadressen/aliassen, afdeling, functie en bedrijf.&#10;;  of  ,  = of   (sales; marketing)&#10;spatie = en   (jan sales)&#10;-woord = uitsluiten   (-extern)&#10;@domein.nl = op domein (ook aliassen), bijv. @contoso.nl; @fabrikam.nl"/>
             </DockPanel>
             <WrapPanel>
+              <TextBlock Text="Soort:" VerticalAlignment="Center" Margin="0,0,6,6"/>
+              <ComboBox x:Name="CmbKind" Width="140" Margin="0,0,14,6"
+                        ToolTip="Toon alles, of alleen gebruikers (incl. mailboxen), groepen of contactpersonen">
+                <ComboBoxItem Content="Alles" Tag="" IsSelected="True"/>
+                <ComboBoxItem Content="Gebruikers" Tag="Gebruiker"/>
+                <ComboBoxItem Content="Groepen" Tag="Groep"/>
+                <ComboBoxItem Content="Contactpersonen" Tag="Contact"/>
+              </ComboBox>
               <CheckBox x:Name="ChkHideGuests"  Content="Gasten verbergen" IsChecked="True" VerticalAlignment="Center" Margin="0,0,14,6"/>
               <CheckBox x:Name="ChkOnlyEnabled" Content="Alleen actieve accounts" VerticalAlignment="Center" Margin="0,0,14,6"
                         ToolTip="Gedeelde, ruimte- en apparatuurmailboxen blijven zichtbaar (hun account is bewust uitgeschakeld)"/>
@@ -5307,6 +6458,10 @@ $script:MainXaml = @'
                       ToolTip="Alle dynamische Entra-groepen van de tenant. Zoeken op domein, afdeling, attribuut of naam in de lidmaatschapsregel, met leden per groep."/>
               <Button x:Name="BtnNewGroup" Content="Nieuwe groep / lijst..." Style="{StaticResource BtnGreen}" Padding="10,4"
                       ToolTip="Distributielijst, beveiligingsgroep met e-mail, Microsoft 365-groep, dynamische distributielijst of ruimtelijst aanmaken (via de wachtrij). Vereist Exchange-verbinding."/>
+              <Button x:Name="BtnEntraGroupCsv" Content="Entra-groep uit CSV..." Style="{StaticResource BtnGreen}" Padding="10,4"
+                      ToolTip="Entra-beveiligingsgroep of Microsoft 365-groep aanmaken (of een bestaande kiezen) en vullen met de accounts uit een CSV-kolom met mailadressen. Via de wachtrij, alleen Graph nodig."/>
+              <Button x:Name="BtnGroupType" Content="Assigned / Dynamic..." Padding="10,4"
+                      ToolTip="Membership type van een Entra-groep omzetten: Assigned naar Dynamic (met membership rule) of Dynamic naar Assigned (huidige leden blijven). Via de wachtrij, alleen Graph nodig."/>
             </WrapPanel>
             <TextBlock x:Name="LblUserCount" Foreground="Gray" Margin="0,0,0,6"/>
           </StackPanel>
@@ -5314,7 +6469,8 @@ $script:MainXaml = @'
         <DataGrid x:Name="UserGrid" SelectionMode="Extended">
           <DataGrid.Columns>
             <DataGridTextColumn Header="Naam"     Binding="{Binding Naam}"     Width="3*" ElementStyle="{StaticResource CellText}"/>
-            <DataGridTextColumn Header="UPN"      Binding="{Binding UPN}"      Width="3*" ElementStyle="{StaticResource CellText}"/>
+            <DataGridTextColumn Header="Soort"    Binding="{Binding Soort}"    Width="2*" ElementStyle="{StaticResource CellText}"/>
+            <DataGridTextColumn Header="UPN / mail" Binding="{Binding UPN}"    Width="3*" ElementStyle="{StaticResource CellText}"/>
             <DataGridTextColumn Header="Afdeling" Binding="{Binding Afdeling}" Width="2*" ElementStyle="{StaticResource CellText}"/>
             <DataGridTextColumn Header="Functie"  Binding="{Binding Functie}"  Width="2*" ElementStyle="{StaticResource CellText}"/>
             <DataGridTextColumn Header="Status"   Binding="{Binding Status}"   Width="85" ElementStyle="{StaticResource CellText}"/>
@@ -5622,6 +6778,29 @@ $script:MainXaml = @'
             </DockPanel>
           </TabItem>
         </TabControl>
+
+        <!-- ===== Groep / contactpersoon ===== -->
+        <DockPanel x:Name="ObjectPanel" Grid.Row="2" Visibility="Collapsed" Background="White">
+          <WrapPanel DockPanel.Dock="Top" Margin="12,10,12,0">
+            <Button x:Name="BtnObjEntra" Content="Openen in Entra"/>
+            <Button x:Name="BtnObjType" Content="Assigned / Dynamic..." IsEnabled="False"
+                    ToolTip="Membership type van deze groep omzetten (Assigned / Dynamic). Via de wachtrij."/>
+            <Button x:Name="BtnObjExo" Content="Leden beheren (Exchange)..." IsEnabled="False"/>
+            <Button x:Name="BtnObjCopyMembers" Content="Leden kopi&#235;ren" Style="{StaticResource BtnGray}" IsEnabled="False"/>
+            <Button x:Name="BtnObjRefresh" Content="Vernieuwen" Style="{StaticResource BtnGray}"/>
+          </WrapPanel>
+          <TextBox x:Name="TxtObjInfo" DockPanel.Dock="Top" Margin="12,4,12,8" MaxHeight="260" IsReadOnly="True" TextWrapping="Wrap"
+                   VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" Background="#FAFAFA"/>
+          <TextBlock x:Name="LblObjMembers" DockPanel.Dock="Top" FontWeight="SemiBold" Margin="12,0,12,6" TextWrapping="Wrap"/>
+          <DataGrid x:Name="ObjMemberGrid" Margin="12,0,12,12" SelectionMode="Single">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="Naam"       Binding="{Binding Naam}"   Width="2*"  ElementStyle="{StaticResource CellText}"/>
+              <DataGridTextColumn Header="UPN / mail" Binding="{Binding UPN}"    Width="2*"  ElementStyle="{StaticResource CellText}"/>
+              <DataGridTextColumn Header="Type"       Binding="{Binding Type}"   Width="110" ElementStyle="{StaticResource CellText}"/>
+              <DataGridTextColumn Header="Status"     Binding="{Binding Status}" Width="100" ElementStyle="{StaticResource CellText}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
 
         <!-- ===== Bulk (meerdere gebruikers) ===== -->
         <TabControl x:Name="BulkTabs" Grid.Row="2" Padding="0" Visibility="Collapsed">
@@ -5946,7 +7125,11 @@ $script:DynOverviewXaml = @'
       <Button DockPanel.Dock="Right" Content="Sluiten" Style="{StaticResource BtnGray}" IsCancel="True" Margin="8,0,0,6"/>
       <Button x:Name="DG_BtnExport" DockPanel.Dock="Right" Content="Exporteren naar CSV..." Style="{StaticResource BtnGray}" Margin="8,0,0,6"/>
       <Button x:Name="DG_BtnCopy" DockPanel.Dock="Right" Content="Kopi&#235;ren (Excel)" Style="{StaticResource BtnGray}" Margin="8,0,0,6"/>
-      <Button x:Name="DG_BtnOpen" Content="Openen in Entra" HorizontalAlignment="Left"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+        <Button x:Name="DG_BtnOpen" Content="Openen in Entra"/>
+        <Button x:Name="DG_BtnToStatic" Content="Omzetten naar Assigned..." Style="{StaticResource BtnGray}"
+                ToolTip="Membership type van de geselecteerde groep wijzigen van Dynamic naar Assigned. De huidige leden blijven staan. Via de wachtrij."/>
+      </StackPanel>
     </DockPanel>
     <Grid>
       <Grid.ColumnDefinitions>
@@ -6394,6 +7577,153 @@ $script:CsvXaml = @'
 </Window>
 '@
 
+$script:EntraGroupCsvXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Entra-groep vullen uit CSV" Width="980" Height="780" MinWidth="760" MinHeight="560" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" Background="#F5F5F5" FontFamily="Segoe UI" FontSize="12">
+  <Window.Resources>
+{{STYLES}}
+  </Window.Resources>
+  <DockPanel Margin="14">
+    <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
+               Text="Maak een Entra-groep aan (of kies een bestaande) en vul die met de accounts uit een CSV-kolom met mailadressen. Adressen worden gezocht op UPN, primair mailadres en aliassen, dus ook gasten. Er wordt nog niets aangemaakt: alles gaat naar de wachtrij."/>
+    <StackPanel DockPanel.Dock="Top">
+      <GroupBox Header="1. Groep">
+        <StackPanel>
+          <WrapPanel>
+            <RadioButton x:Name="EG_RbNew" GroupName="EgMode" IsChecked="True" Content="Nieuwe groep aanmaken" Margin="0,0,24,6"/>
+            <RadioButton x:Name="EG_RbExisting" GroupName="EgMode" Content="Bestaande Entra-groep vullen"/>
+          </WrapPanel>
+          <Grid x:Name="EG_PnlNew">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="130"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <TextBlock Text="Naam" Style="{StaticResource FieldLabel}"/>
+            <TextBox x:Name="EG_TxtName" Grid.Column="1" Style="{StaticResource FieldBox}"/>
+            <TextBlock Grid.Row="1" Text="Soort" Style="{StaticResource FieldLabel}"/>
+            <ComboBox x:Name="EG_CmbType" Grid.Row="1" Grid.Column="1" Height="26" Margin="0,0,0,6" SelectedIndex="0">
+              <ComboBoxItem Content="Beveiligingsgroep (toegewezen) - voor rechten, Intune, licenties, apps"/>
+              <ComboBoxItem Content="Microsoft 365-groep - met gedeelde mailbox, agenda en SharePoint (privé)"/>
+            </ComboBox>
+            <TextBlock Grid.Row="2" Text="Alias (mailNickname)" Style="{StaticResource FieldLabel}"/>
+            <TextBox x:Name="EG_TxtAlias" Grid.Row="2" Grid.Column="1" Style="{StaticResource FieldBox}"
+                     ToolTip="Wordt uit de naam gemaakt. Bij een Microsoft 365-groep wordt dit het mailadres (alias@standaarddomein) en moet het uniek zijn."/>
+            <TextBlock Grid.Row="3" Text="Omschrijving" Style="{StaticResource FieldLabel}"/>
+            <TextBox x:Name="EG_TxtDesc" Grid.Row="3" Grid.Column="1" Style="{StaticResource FieldBox}" ToolTip="Optioneel"/>
+          </Grid>
+          <DockPanel x:Name="EG_PnlExisting" Visibility="Collapsed">
+            <Button x:Name="EG_BtnPickGroup" Content="Groep kiezen..."/>
+            <TextBlock x:Name="EG_LblGroup" Text="(nog geen groep gekozen)" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="Gray" Margin="4,0,0,6"/>
+          </DockPanel>
+        </StackPanel>
+      </GroupBox>
+      <GroupBox Header="2. CSV met mailadressen">
+        <StackPanel>
+          <DockPanel>
+            <Button x:Name="EG_BtnLoad" Content="CSV kiezen..."/>
+            <TextBlock x:Name="EG_LblFile" VerticalAlignment="Center" Foreground="Gray" Margin="4,0,0,6" TextTrimming="CharacterEllipsis"/>
+          </DockPanel>
+          <WrapPanel>
+            <TextBlock Text="Kolom met mailadressen:" Style="{StaticResource FieldLabel}"/>
+            <ComboBox x:Name="EG_CmbColumn" Width="260" Height="26" Margin="0,0,16,6" IsEnabled="False"/>
+            <CheckBox x:Name="EG_ChkProblems" Content="Alleen afwijkingen tonen (niet gevonden, al lid, dubbel)" VerticalAlignment="Center" Margin="0,0,0,6"/>
+          </WrapPanel>
+          <TextBlock Style="{StaticResource Hint}" Margin="0"
+                     Text="Scheidingsteken ; , of tab wordt herkend. Een bestand zonder kopregel (alleen adressen) mag ook. 'Naam &lt;adres&gt;' en meerdere adressen in 1 cel worden herkend. De kolom met de meeste mailadressen wordt automatisch gekozen."/>
+        </StackPanel>
+      </GroupBox>
+    </StackPanel>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+      <Button DockPanel.Dock="Right" Content="Annuleren" Style="{StaticResource BtnGray}" IsCancel="True" Margin="8,0,0,6"/>
+      <Button x:Name="EG_BtnOk" DockPanel.Dock="Right" Content="Naar wachtrij" Style="{StaticResource BtnGreen}" Margin="8,0,0,6"/>
+      <TextBlock x:Name="EG_LblStatus" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,0,0,6"/>
+    </DockPanel>
+    <DataGrid x:Name="EG_Grid">
+      <DataGrid.Columns>
+        <DataGridTextColumn Header="Adres (CSV)" Binding="{Binding Adres}"  Width="2*"  ElementStyle="{StaticResource CellText}"/>
+        <DataGridTextColumn Header="Naam"        Binding="{Binding Naam}"   Width="2*"  ElementStyle="{StaticResource CellText}"/>
+        <DataGridTextColumn Header="UPN"         Binding="{Binding UPN}"    Width="2*"  ElementStyle="{StaticResource CellText}"/>
+        <DataGridTextColumn Header="Type"        Binding="{Binding Type}"   Width="120" ElementStyle="{StaticResource CellText}"/>
+        <DataGridTextColumn Header="Status"      Binding="{Binding Status}" Width="2*"  ElementStyle="{StaticResource CellQueue}"/>
+      </DataGrid.Columns>
+    </DataGrid>
+  </DockPanel>
+</Window>
+'@
+
+$script:GroupTypeXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Membership type wijzigen - Assigned / Dynamic" Width="920" Height="760" MinWidth="720" MinHeight="560" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" Background="#F5F5F5" FontFamily="Segoe UI" FontSize="12">
+  <Window.Resources>
+{{STYLES}}
+  </Window.Resources>
+  <DockPanel Margin="14">
+    <TextBlock DockPanel.Dock="Top" Style="{StaticResource Hint}"
+               Text="Zet het membership type van een Entra-groep om: Assigned (vaste leden) naar Dynamic (leden volgen uit een membership rule) of andersom. Naam, object-id en alle toewijzingen (apps, licenties, Intune, CA) blijven gelijk. Er wordt nog niets gewijzigd: de omzetting gaat naar de wachtrij."/>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
+      <Button DockPanel.Dock="Right" Content="Annuleren" Style="{StaticResource BtnGray}" IsCancel="True" Margin="8,0,0,6"/>
+      <Button x:Name="GT_BtnOk" DockPanel.Dock="Right" Content="Naar wachtrij" Style="{StaticResource BtnGreen}" IsEnabled="False" Margin="8,0,0,6"/>
+      <TextBlock x:Name="GT_LblStatus" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,0,0,6"/>
+    </DockPanel>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel>
+        <GroupBox Header="1. Groep">
+          <StackPanel>
+            <DockPanel>
+              <Button x:Name="GT_BtnPick" Content="Groep kiezen..."/>
+              <TextBlock x:Name="GT_LblGroup" Text="(nog geen groep gekozen)" VerticalAlignment="Center" FontWeight="SemiBold" Foreground="Gray" Margin="4,0,0,6" TextWrapping="Wrap"/>
+            </DockPanel>
+            <TextBlock x:Name="GT_LblDirection" FontSize="16" FontWeight="SemiBold" Margin="0,2,0,4"/>
+          </StackPanel>
+        </GroupBox>
+        <GroupBox x:Name="GT_GrpChange" Header="2. Membership type" IsEnabled="False">
+          <StackPanel>
+            <StackPanel x:Name="GT_PnlDyn" Visibility="Collapsed">
+              <TextBlock Text="Rule builder (of typ / plak de membership rule hieronder):" FontWeight="SemiBold" Margin="0,0,0,4"/>
+              <WrapPanel>
+                <ComboBox x:Name="GT_CmbField" Width="260" Height="26" IsEditable="True" Margin="0,0,6,6" MaxDropDownHeight="420"
+                          ToolTip="Property. Je kunt ook zelf typen, bijv. user.extension_&lt;appid&gt;_naam."/>
+                <ComboBox x:Name="GT_CmbOp" Width="125" Height="26" Margin="0,0,6,6" ToolTip="Operator"/>
+                <TextBox x:Name="GT_TxtValue" Width="230" Height="26" VerticalContentAlignment="Center" Margin="0,0,6,6"
+                         ToolTip="Value. Bij -in / -notIn: meerdere waarden gescheiden door komma. Bij memberOf: object-id('s) van de groep(en). Bij assignedPlans: servicePlanId. Enter = toevoegen met -and."/>
+                <Button x:Name="GT_BtnAnd" Content="+ -and"/>
+                <Button x:Name="GT_BtnOr" Content="+ -or" Style="{StaticResource BtnGray}"/>
+              </WrapPanel>
+              <DockPanel>
+                <Button x:Name="GT_BtnCopyRule" DockPanel.Dock="Right" Content="Rule van andere Dynamic group..." Style="{StaticResource BtnGray}" Margin="8,0,0,6"
+                        ToolTip="Neem de membership rule over van een bestaande Dynamic group en pas hem eventueel aan."/>
+                <TextBlock Text="Membership rule:" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,0,6"/>
+              </DockPanel>
+              <TextBox x:Name="GT_TxtRule" Height="110" TextWrapping="Wrap" AcceptsReturn="True" VerticalScrollBarVisibility="Auto"
+                       FontFamily="Consolas" Margin="0,0,0,6"/>
+              <CheckBox x:Name="GT_ChkPaused" Content="Rule processing op Paused zetten (later op On zetten in Entra)" Margin="0,0,0,6"
+                        ToolTip="Handig om eerst te controleren. Let op: zolang processing op Paused staat worden de leden niet bijgewerkt."/>
+            </StackPanel>
+            <StackPanel x:Name="GT_PnlStatic" Visibility="Collapsed">
+              <TextBlock Text="Huidige membership rule (wordt in het log gezet voor herstel):" FontWeight="SemiBold" Margin="0,0,0,4"/>
+              <TextBox x:Name="GT_TxtOldRule" Height="90" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                       FontFamily="Consolas" Background="#FAFAFA" Margin="0,0,0,6"/>
+            </StackPanel>
+            <TextBlock x:Name="GT_LblImpact" TextWrapping="Wrap" Margin="0,4,0,8" Foreground="#8A4B00"/>
+            <CheckBox x:Name="GT_ChkBackup" IsChecked="True" Content="Huidige leden eerst opslaan als CSV (back-up)"/>
+          </StackPanel>
+        </GroupBox>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</Window>
+'@
+
 # Celkleur per veldkolom in het overzicht; {{P}} = veldnaam
 $script:OvCellStyleXaml = @'
 <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType="DataGridCell">
@@ -6516,7 +7846,8 @@ function New-MainWindow {
 
     $names = @(
         'HeaderPanel', 'TxtTenant', 'LblGraph', 'LblExo', 'BtnConnectGraph', 'BtnConnectExo',
-        'MainArea', 'UserPanel', 'TxtSearch', 'BtnSearch', 'TxtFilter', 'ChkHideGuests', 'ChkOnlyEnabled', 'ChkOnlyFwd', 'CmbMbxType', 'BtnSelectAll', 'BtnOverview', 'BtnCsv', 'BtnFwdOverview', 'BtnRcptOverview', 'BtnDynOverview', 'BtnNewGroup', 'LblUserCount', 'UserGrid',
+        'MainArea', 'UserPanel', 'TxtSearch', 'BtnSearch', 'TxtFilter', 'BtnDomains', 'ChkHideGuests', 'ChkOnlyEnabled', 'ChkOnlyFwd', 'CmbMbxType', 'BtnSelectAll', 'BtnOverview', 'BtnCsv', 'BtnFwdOverview', 'BtnRcptOverview', 'BtnDynOverview', 'BtnNewGroup', 'BtnEntraGroupCsv', 'BtnGroupType', 'LblUserCount', 'CmbKind',
+        'ObjectPanel', 'BtnObjEntra', 'BtnObjType', 'BtnObjExo', 'BtnObjCopyMembers', 'BtnObjRefresh', 'TxtObjInfo', 'LblObjMembers', 'ObjMemberGrid', 'UserGrid',
         'LblUser', 'LblUserSub', 'LblUserQueue', 'SyncWarn', 'DetailTabs', 'TabEntra', 'TabMbx', 'TabFwd', 'TabFolder', 'TabScan',
         'BtnEntraSave', 'BtnEntraReset', 'LblEntraDirty', 'ChkAccountEnabled', 'TxtManager', 'BtnMgrPick', 'BtnMgrClear', 'TxtInfo',
         'BtnMbxRefresh', 'LblMbxInfo', 'MbxContent', 'MbxFullGrid', 'BtnFullAdd', 'ChkAutoMap', 'BtnFullRemove',
@@ -6624,6 +7955,7 @@ function New-MainWindow {
             Write-Log "Verbonden met Exchange Online als $($ci.UserPrincipalName) (organisatie $org)" "success"
             Set-Status "Verbonden met Exchange Online" "success"
             Update-UserExoColumns
+            Add-ContactListRows
             if ($script:CurrentUser) { Reset-ExoState; Invoke-TabActivated }
         }
         else {
@@ -6635,6 +7967,8 @@ function New-MainWindow {
     $script:BtnSearch.Add_Click({ Invoke-UserSearch })
     $script:TxtSearch.Add_KeyDown({ if ($_.Key -eq 'Return') { Invoke-UserSearch } })
     $script:TxtFilter.Add_TextChanged({ Update-UserFilter })
+    $script:BtnDomains.Add_Click({ Show-UserDomainMenu })
+    Update-UserDomainButton
     $script:ChkHideGuests.Add_Click({ Update-UserFilter })
     $script:ChkOnlyEnabled.Add_Click({ Update-UserFilter })
     $script:ChkOnlyFwd.Add_Click({ Update-UserFilter })
@@ -6646,6 +7980,40 @@ function New-MainWindow {
         # Invoke-Queue vraagt zelf om bevestiging (Nee = later via 'Alles uitvoeren')
         if (Show-NewGroupDialog) { Invoke-Queue }
     })
+    $script:BtnEntraGroupCsv.Add_Click({ if (Show-EntraGroupCsvDialog) { Invoke-Queue } })
+    $script:BtnGroupType.Add_Click({ if (Show-GroupTypeDialog) { Invoke-Queue } })
+    $script:CmbKind.Add_SelectionChanged({ Update-UserFilter })
+    # Groep / contactpersoon rechts
+    $script:BtnObjEntra.Add_Click({
+        $s = $script:ObjState
+        if (-not $s -or -not $s.Id -or $s.Cat -ne 'Groep') { return }
+        Start-Process "https://entra.microsoft.com/$((Get-MgContext).TenantId)/#view/Microsoft_AAD_IAM/GroupDetailsMenuBlade/~/Overview/groupId/$($s.Id)"
+    })
+    $script:BtnObjType.Add_Click({
+        $s = $script:ObjState
+        if (-not $s -or $s.Cat -ne 'Groep') { return }
+        if (Show-GroupTypeDialog -GroupId $s.Id) {
+            Invoke-Queue
+            Open-DirectoryObject $s.Row
+        }
+    })
+    $script:BtnObjExo.Add_Click({
+        $s = $script:ObjState
+        if (-not $s) { return }
+        $addr = if ($s.Group -and $s.Group.mail) { [string]$s.Group.mail } else { [string]$s.Row['UPN'] }
+        Show-RecipientOverview -Select $addr
+        if ($s.Cat -eq 'Groep') { Open-DirectoryObject $s.Row }
+    })
+    $script:BtnObjCopyMembers.Add_Click({
+        $s = $script:ObjState
+        if (-not $s -or -not $s.Members.Count) { return }
+        $lines = @("Naam`tUPN / mail`tType`tStatus")
+        foreach ($m in $s.Members) { $lines += "$($m.Naam)`t$($m.UPN)`t$($m.Type)`t$($m.Status)" }
+        [System.Windows.Clipboard]::SetText(($lines -join "`r`n"))
+        Set-Status "$($s.Members.Count) lid/leden gekopieerd - plakken in Excel" "success"
+    })
+    $script:BtnObjRefresh.Add_Click({ if ($script:ObjState) { Open-DirectoryObject $script:ObjState.Row } })
+    $script:ObjMemberGrid.Add_MouseDoubleClick({ Open-ObjMember })
     $script:BtnSelectAll.Add_Click({ $script:UserGrid.SelectAll(); [void]$script:UserGrid.Focus() })
     $script:BtnOverview.Add_Click({ Show-OverviewDialog })
     $script:BtnCsv.Add_Click({ Show-CsvDialog })
