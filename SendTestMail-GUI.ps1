@@ -1,9 +1,10 @@
-﻿<#
+<#
 .SYNOPSIS
     WPF GUI om een testmail via SMTP te versturen.
 .DESCRIPTION
     Interactief SMTP-server, poort, credentials, afzender, ontvanger, onderwerp en body invullen
-    en een testmail versturen. Gebruikt System.Net.Mail.SmtpClient (STARTTLS op 587/25).
+    en een testmail versturen. Ondersteunt impliciete SSL (465) en
+    STARTTLS (587/25/2525) via een eigen SMTP-client op SslStream.
 #>
 
 # WPF vereist STA; herstart indien nodig
@@ -77,18 +78,25 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
                 <TextBlock Style="{StaticResource Lbl}" Text="Server"/>
                 <ComboBox Grid.Column="1" x:Name="cbServer" IsEditable="True">
+                    <ComboBoxItem Content="server122.yourhosting.nl"/>
                     <ComboBoxItem Content="c23008-p1.proxhost.nl"/>
                     <ComboBoxItem Content="smtp.eoo.support"/>
                 </ComboBox>
                 <TextBlock Grid.Column="2" Style="{StaticResource Lbl}" Text="Poort" Margin="10,0,10,0"/>
                 <ComboBox Grid.Column="3" x:Name="cbPort" IsEditable="True">
+                    <ComboBoxItem Content="465"/>
                     <ComboBoxItem Content="587"/>
                     <ComboBoxItem Content="25"/>
                     <ComboBoxItem Content="2525"/>
                 </ComboBox>
 
-                <CheckBox Grid.Row="1" Grid.Column="1" x:Name="chkSsl" Content="SSL/TLS gebruiken (STARTTLS)" IsChecked="True" Margin="0,6"/>
-                <CheckBox Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="3" x:Name="chkAuth" Content="Authenticatie" IsChecked="True" Margin="230,6,0,6"/>
+                <TextBlock Grid.Row="1" Style="{StaticResource Lbl}" Text="Beveiliging"/>
+                <ComboBox Grid.Row="1" Grid.Column="1" x:Name="cbSecurity" SelectedIndex="1">
+                    <ComboBoxItem Content="STARTTLS (587/25)"/>
+                    <ComboBoxItem Content="SSL/TLS (465)"/>
+                    <ComboBoxItem Content="Geen"/>
+                </ComboBox>
+                <CheckBox Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" x:Name="chkAuth" Content="Authenticatie" IsChecked="True" Margin="10,0,0,0" VerticalAlignment="Center"/>
 
                 <TextBlock Grid.Row="2" Style="{StaticResource Lbl}" Text="Gebruikersnaam"/>
                 <TextBox Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" x:Name="tbUser"/>
@@ -157,7 +165,187 @@ function Write-Log {
     $line = "[{0}] {1}`r`n" -f (Get-Date -Format 'HH:mm:ss'), $Message
     $ui.tbLog.AppendText($line)
     $ui.tbLog.ScrollToEnd()
+    # Log direct tekenen, ook tijdens het versturen
+    $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
 }
+
+# ---------------------------------------------------------------------------
+# SMTP client. System.Net.Mail.SmtpClient kan geen impliciete SSL (poort 465).
+# ---------------------------------------------------------------------------
+$script:TlsInfo = @{}
+
+function Read-SmtpReply {
+    param($Conn, [string]$Expect, [string]$Step)
+    $lines = @()
+    do {
+        $line = $Conn.Reader.ReadLine()
+        if ($null -eq $line) { throw "${Step}: de server heeft de verbinding verbroken." }
+        $lines += $line
+    } while ($line.Length -gt 3 -and $line[3] -eq '-')
+    if (-not $line.StartsWith($Expect)) { throw "${Step}: server antwoordt '$($lines -join ' | ')'" }
+    $lines
+}
+
+function Send-SmtpCommand {
+    param($Conn, [string]$Command, [string]$Expect, [string]$Step)
+    $Conn.Writer.WriteLine($Command)
+    Read-SmtpReply -Conn $Conn -Expect $Expect -Step $Step
+}
+
+function Set-SmtpStream {
+    param($Conn, $Stream)
+    $Conn.Stream = $Stream
+    $Conn.Reader = New-Object System.IO.StreamReader($Stream, [System.Text.Encoding]::ASCII)
+    $Conn.Writer = New-Object System.IO.StreamWriter($Stream, [System.Text.Encoding]::ASCII)
+    $Conn.Writer.NewLine   = "`r`n"
+    $Conn.Writer.AutoFlush = $true
+}
+
+function Enable-SmtpTls {
+    param($Conn, [string]$Server)
+    $script:TlsInfo = @{ Errors = 'None'; Names = ''; Expires = '' }
+    $callback = [System.Net.Security.RemoteCertificateValidationCallback]{
+        param($source, $cert, $chain, $policyErrors)
+        $script:TlsInfo.Errors = "$policyErrors"
+        if ($cert) {
+            $c2  = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cert)
+            $san = $c2.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.17' }
+            $script:TlsInfo.Names   = if ($san) { $san.Format($false) } else { $c2.Subject }
+            $script:TlsInfo.Expires = $c2.NotAfter.ToString('yyyy-MM-dd')
+        }
+        "$policyErrors" -eq 'None'
+    }
+    $ssl = New-Object System.Net.Security.SslStream($Conn.Stream, $false, $callback)
+    try {
+        # None = het besturingssysteem kiest de TLS-versie
+        $ssl.AuthenticateAsClient($Server, $null, [System.Security.Authentication.SslProtocols]::None, $false)
+    }
+    catch {
+        $i = $script:TlsInfo
+        if ($i.Errors -match 'NameMismatch') {
+            throw "Certificaat hoort niet bij '$Server'. Het is geldig voor: $($i.Names). Vul die naam in als server."
+        }
+        if ($i.Errors -ne 'None') {
+            throw "Certificaat niet vertrouwd ($($i.Errors)). Namen: $($i.Names), geldig tot $($i.Expires)."
+        }
+        throw "TLS-verbinding mislukt: $($_.Exception.GetBaseException().Message)"
+    }
+    Set-SmtpStream -Conn $Conn -Stream $ssl
+    Write-Log "TLS OK ($($ssl.SslProtocol)), certificaat geldig tot $($script:TlsInfo.Expires)."
+}
+
+function Connect-Smtp {
+    param([string]$Server, [int]$Port, [ValidateSet('STARTTLS', 'SSL', 'Geen')][string]$Security,
+          [string]$User, [string]$Password, [int]$TimeoutMs = 15000)
+
+    $conn = @{ Client = New-Object System.Net.Sockets.TcpClient; Stream = $null; Reader = $null; Writer = $null }
+    try {
+        try { $connected = $conn.Client.ConnectAsync($Server, $Port).Wait($TimeoutMs) }
+        catch { throw "Kan niet verbinden met ${Server}:${Port}: $($_.Exception.GetBaseException().Message)" }
+        if (-not $connected) { throw "Geen antwoord van ${Server}:$Port (time-out). Poort geblokkeerd of verkeerd?" }
+
+        $net = $conn.Client.GetStream()
+        $net.ReadTimeout  = $TimeoutMs
+        $net.WriteTimeout = $TimeoutMs
+        Set-SmtpStream -Conn $conn -Stream $net
+
+        if ($Security -eq 'SSL') { Enable-SmtpTls -Conn $conn -Server $Server }
+        $null = Read-SmtpReply -Conn $conn -Expect '220' -Step 'Begroeting'
+
+        $ehlo = "EHLO $([System.Net.Dns]::GetHostName())"
+        $caps = Send-SmtpCommand $conn $ehlo '250' 'EHLO'
+        if ($Security -eq 'STARTTLS') {
+            if (-not ($caps -match '^250[- ]STARTTLS')) { throw "Server biedt geen STARTTLS aan op poort $Port." }
+            $null = Send-SmtpCommand $conn 'STARTTLS' '220' 'STARTTLS'
+            Enable-SmtpTls -Conn $conn -Server $Server
+            $caps = Send-SmtpCommand $conn $ehlo '250' 'EHLO na STARTTLS'
+        }
+
+        if ($User) {
+            $utf8 = [System.Text.Encoding]::UTF8
+            $auth = "$($caps -match '^250[- ]AUTH')"
+            if ($auth -match '\bPLAIN\b') {
+                $token = [Convert]::ToBase64String($utf8.GetBytes("`0$User`0$Password"))
+                $null = Send-SmtpCommand $conn "AUTH PLAIN $token" '235' 'Inloggen'
+            }
+            elseif ($auth -match '\bLOGIN\b') {
+                $null = Send-SmtpCommand $conn 'AUTH LOGIN' '334' 'Inloggen'
+                $null = Send-SmtpCommand $conn ([Convert]::ToBase64String($utf8.GetBytes($User))) '334' 'Inloggen'
+                $null = Send-SmtpCommand $conn ([Convert]::ToBase64String($utf8.GetBytes($Password))) '235' 'Inloggen'
+            }
+            else { throw 'Server biedt geen ondersteunde authenticatie (PLAIN of LOGIN) aan.' }
+            Write-Log "Ingelogd als $User."
+        }
+        $conn
+    }
+    catch {
+        $conn.Client.Dispose()
+        throw
+    }
+}
+
+function ConvertTo-MimeHeader {
+    param([string]$Text)
+    $Text = $Text -replace '[\r\n]+', ' '
+    if ($Text -notmatch '[^\x20-\x7E]' -and $Text.Length -le 60) { return $Text }
+    # RFC 2047: stukken van max. 45 bytes, zonder tekens doormidden te knippen
+    $utf8 = [System.Text.Encoding]::UTF8
+    $parts = @(); $chunk = ''
+    $e = [System.Globalization.StringInfo]::GetTextElementEnumerator($Text)
+    while ($e.MoveNext()) {
+        $el = $e.GetTextElement()
+        if ($chunk -and $utf8.GetByteCount($chunk + $el) -gt 45) { $parts += $chunk; $chunk = '' }
+        $chunk += $el
+    }
+    if ($chunk) { $parts += $chunk }
+    ($parts | ForEach-Object { "=?utf-8?B?$([Convert]::ToBase64String($utf8.GetBytes($_)))?=" }) -join "`r`n "
+}
+
+function Format-MailAddress {
+    param([System.Net.Mail.MailAddress]$Address)
+    if (-not $Address.DisplayName) { return "<$($Address.Address)>" }
+    $name = ConvertTo-MimeHeader $Address.DisplayName
+    if ($name -notlike '=[?]*') { $name = '"' + ($name -replace '(["\\])', '\$1') + '"' }
+    "$name <$($Address.Address)>"
+}
+
+function Send-SmtpMessage {
+    param($Conn, [System.Net.Mail.MailAddress]$From, [System.Net.Mail.MailAddress[]]$To, [string]$Subject, [string]$Body)
+
+    $null = Send-SmtpCommand $Conn "MAIL FROM:<$($From.Address)>" '250' 'Afzender'
+    foreach ($t in $To) { $null = Send-SmtpCommand $Conn "RCPT TO:<$($t.Address)>" '25' "Ontvanger $($t.Address)" }
+    $null = Send-SmtpCommand $Conn 'DATA' '354' 'DATA'
+
+    $now  = [DateTimeOffset]::Now
+    $date = $now.ToString('ddd, dd MMM yyyy HH:mm:ss ', [System.Globalization.CultureInfo]::InvariantCulture) + $now.ToString('zzz').Replace(':', '')
+    $text = $Body -replace '\r?\n', "`r`n"
+    $mime = @(
+        "From: $(Format-MailAddress $From)"
+        "To: $(($To | ForEach-Object { Format-MailAddress $_ }) -join ",`r`n ")"
+        "Subject: $(ConvertTo-MimeHeader $Subject)"
+        "Date: $date"
+        "Message-ID: <$([guid]::NewGuid())@$($From.Host)>"
+        'MIME-Version: 1.0'
+        'Content-Type: text/plain; charset=utf-8'
+        'Content-Transfer-Encoding: base64'
+        ''
+        [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text), 'InsertLineBreaks')
+        '.'
+    ) -join "`r`n"
+    $reply = Send-SmtpCommand $Conn $mime '250' 'Bericht'
+    try { $null = Send-SmtpCommand $Conn 'QUIT' '221' 'QUIT' } catch { }   # bericht is al geaccepteerd
+    "$reply"
+}
+
+# Poort 465 hoort bij impliciete SSL, 587/25/2525 bij STARTTLS
+$ui.cbPort.AddHandler(
+    [System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent,
+    [System.Windows.Controls.TextChangedEventHandler]{
+        switch ($ui.cbPort.Text.Trim()) {
+            '465'                               { $ui.cbSecurity.SelectedIndex = 1 }
+            { $_ -in '587', '25', '2525' }      { $ui.cbSecurity.SelectedIndex = 0 }
+        }
+    })
 
 # Authenticatie aan/uit schakelt velden
 $ui.chkAuth.Add_Click({
@@ -190,51 +378,41 @@ $ui.btnSend.Add_Click({
         return
     }
 
-    if ($port -eq 465) {
-        Write-Log 'Let op: poort 465 (implicit SSL) wordt niet ondersteund door SmtpClient. Gebruik 587 (STARTTLS).'
+    # Adressen vooraf controleren
+    try {
+        $fromAddr = [System.Net.Mail.MailAddress]$from
+        $toAddr   = [System.Net.Mail.MailAddress[]]@($toList)
+    }
+    catch {
+        [System.Windows.MessageBox]::Show('Van of Aan bevat een ongeldig e-mailadres.', 'Controleer invoer', 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    $security = ('STARTTLS', 'SSL', 'Geen')[$ui.cbSecurity.SelectedIndex]
+    if ($security -eq 'Geen' -and $useAuth) {
+        Write-Log 'Waarschuwing: zonder beveiliging gaat het wachtwoord onversleuteld over het netwerk.'
     }
 
     $ui.btnSend.IsEnabled = $false
     $window.Cursor = [System.Windows.Input.Cursors]::Wait
-    Write-Log "Verbinden met ${server}:$port (SSL: $([bool]$ui.chkSsl.IsChecked), Auth: $useAuth)..."
+    Write-Log "Verbinden met ${server}:$port (beveiliging: $security, auth: $useAuth)..."
 
-    $msg  = $null
-    $smtp = $null
+    $conn = $null
     try {
-        [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
-
-        $msg = New-Object System.Net.Mail.MailMessage
-        $msg.From = $from
-        foreach ($t in $toList) { $msg.To.Add($t) }
-        $msg.Subject = $ui.tbSubject.Text
-        $msg.Body    = $ui.tbBody.Text
-        $msg.SubjectEncoding = [System.Text.Encoding]::UTF8
-        $msg.BodyEncoding    = [System.Text.Encoding]::UTF8
-
-        $smtp = New-Object System.Net.Mail.SmtpClient($server, $port)
-        $smtp.EnableSsl = [bool]$ui.chkSsl.IsChecked
-        $smtp.Timeout   = 30000
-        if ($useAuth) {
-            $smtp.UseDefaultCredentials = $false
-            $smtp.Credentials = New-Object System.Net.NetworkCredential($user, $ui.pbPass.Password)
-        }
-
-        $smtp.Send($msg)
-        Write-Log "Testmail verstuurd van $from naar $($toList -join ', ')."
-        [System.Windows.MessageBox]::Show('Testmail succesvol verstuurd.', 'Gelukt', 'OK', 'Information') | Out-Null
+        $login = @{}
+        if ($useAuth) { $login = @{ User = $user; Password = $ui.pbPass.Password } }
+        $conn  = Connect-Smtp -Server $server -Port $port -Security $security @login
+        $reply = Send-SmtpMessage -Conn $conn -From $fromAddr -To $toAddr -Subject $ui.tbSubject.Text -Body $ui.tbBody.Text
+        Write-Log "Geaccepteerd door server: $reply"
+        [System.Windows.MessageBox]::Show('Testmail geaccepteerd door de server.', 'Gelukt', 'OK', 'Information') | Out-Null
     }
     catch {
-        $ex = $_.Exception
-        Write-Log "FOUT: $($ex.Message)"
-        while ($ex.InnerException) {
-            $ex = $ex.InnerException
-            Write-Log "  -> $($ex.Message)"
-        }
-        [System.Windows.MessageBox]::Show("Versturen mislukt:`n$($_.Exception.Message)", 'Fout', 'OK', 'Error') | Out-Null
+        $message = $_.Exception.GetBaseException().Message
+        Write-Log "FOUT: $message"
+        [System.Windows.MessageBox]::Show("Versturen mislukt:`n$message", 'Fout', 'OK', 'Error') | Out-Null
     }
     finally {
-        if ($msg)  { $msg.Dispose() }
-        if ($smtp) { $smtp.Dispose() }
+        if ($conn) { $conn.Client.Dispose() }
         $window.Cursor = $null
         $ui.btnSend.IsEnabled = $true
     }
