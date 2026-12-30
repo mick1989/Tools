@@ -5597,7 +5597,7 @@ $script:Forms = [ordered]@{
             New-Field file 'Detection script (.ps1)' file -H 'Bij bewerken: leeg laten om het huidige script te behouden.'
             New-Field file2 'Remediation script (.ps1)' file -H 'Optioneel; zonder dit script wordt alleen gedetecteerd.'
             Get-NameFields
-            New-Field publisher 'Publisher' text 'Easy Office Online'
+            New-Field publisher 'Publisher' text 'Mick'
             New-Field runAsAccount 'Run this script using' combo 'system' @((New-Opt system 'System'), (New-Opt user 'Logged on user'))
             New-Field enforceSignatureCheck 'Enforce script signature check' bool $false
             New-Field runAs64 'Run script in 64-bit PowerShell' bool $true
