@@ -1676,7 +1676,7 @@ function Get-TabXaml {
 $script:MainXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Intune Manager - Easy Office Online" Width="1400" Height="920" MinWidth="1100" MinHeight="650"
+        Title="Intune Manager - Pandora" Width="1400" Height="920" MinWidth="1100" MinHeight="650"
         WindowStartupLocation="CenterScreen" Background="#F6F9FC" FontFamily="Segoe UI" FontSize="12">
   <Window.Resources>
 {{STYLES}}
@@ -1698,7 +1698,7 @@ $script:MainXaml = @'
           <Border Background="#53D4A6" CornerRadius="4" Width="8" Height="30" Margin="0,0,12,0"/>
           <StackPanel VerticalAlignment="Center">
             <TextBlock Text="Intune Manager" Foreground="White" FontSize="20" FontWeight="SemiBold"/>
-            <TextBlock Text="Easy Office Online  |  assignments, apps, policies, Autopilot en enrollment in een overzicht" Foreground="#A9C4DD" FontSize="11"/>
+            <TextBlock Text="Assignments, apps, policies, Autopilot en enrollment in een overzicht" Foreground="#A9C4DD" FontSize="11"/>
           </StackPanel>
         </StackPanel>
       </DockPanel>
